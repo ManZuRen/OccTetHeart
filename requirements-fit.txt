@@ -1,0 +1,10 @@
+# Linux, Python 3.10-3.12. scripts/setup.sh installs PyTorch and the CUDA extension.
+numpy==1.26.4
+scipy==1.14.1
+nibabel==5.3.2
+meshio==5.3.5
+plyfile==1.1.2
+pillow==11.3.0
+tqdm==4.67.1
+matplotlib==3.10.3
+tensorboard==2.19.0

@@ -1,6 +1,9 @@
-﻿import torch
+from __future__ import annotations
+from typing import TYPE_CHECKING
+import torch
 
-from scene.hierarchical_tetrahedra_model import HierarchicalTetrahedraModel
+if TYPE_CHECKING:
+    from scene.hierarchical_tetrahedra_model import HierarchicalTetrahedraModel
 
 
 def _infer_tets_device(tets):

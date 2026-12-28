@@ -19,7 +19,9 @@ from utils.volume_training_helpers import (
 
 def parse_args():
     parser = ArgumentParser(description="Render a tetrahedral mesh into a 3D occupancy volume using half-space occupancy.")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--mesh", type=str, required=True, help="Input tetra mesh (.msh).")
+    parser.add_argument("--mesh-is-local", action="store_true", help="Use for final meshes exported by training.")
     parser.add_argument("--gt-nifti", type=str, required=True, help="GT / reference NIfTI used for grid shape, direction, decimeter-scaled spacing, and export affine.")
     parser.add_argument("--label-value", type=int, default=2, help="Foreground label value inside the GT NIfTI. Use 1 for an already-binary mask.")
     parser.add_argument("--output-dir", type=str, default="./output_soft_volume_render", help="Output root directory.")
@@ -35,6 +37,7 @@ def parse_args():
         help="Block size used by the 3D tetra occupancy renderer.",
     )
     parser.add_argument("--tetra-chunk-size", type=int, default=128, help="Tetrahedra processed per block chunk.")
+    parser.add_argument("--adaptive-support", action="store_true", help="Use per-cell bounds for --boundary-thresh instead of a scalar padding.")
     parser.add_argument("--boundary-thresh", type=float, default=1e-4, help="Outside-threshold used to derive soft-boundary AABB expansion.")
     parser.add_argument("--soft-boundary-width", type=float, default=None, help="Explicit AABB expansion width in world units. Overrides --boundary-thresh.")
     parser.add_argument("--binary-thresh", type=float, default=0.5, help="Threshold used for hard occupancy export.")
@@ -52,8 +55,8 @@ def parse_args():
 
 def main():
     args = parse_args()
-    if not torch.cuda.is_available():
-        raise RuntimeError("render_tet_soft_volume.py currently requires CUDA because OccTetHeart tetra processing is CUDA-oriented.")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA unavailable. Use --device cpu for occupancy rendering.")
     if args.tetra_chunk_size <= 0:
         raise ValueError("--tetra-chunk-size must be positive.")
     if min(args.block_size) <= 0:
@@ -67,7 +70,7 @@ def main():
         gt_mask_zyx = (label_zyx > 0.0).astype(np.float32)
 
     spacing_xyz = _get_scaled_spacing_xyz(volume, scale=args.physical_scale)
-    training_tetra = _build_training_tetra(args.mesh, volume)
+    training_tetra = _build_training_tetra(args.mesh, volume, apply_inv_direction=not args.mesh_is_local)
 
     if args.render_full_volume:
         render_shape_zyx = tuple(int(v) for v in gt_mask_zyx.shape)
@@ -79,7 +82,7 @@ def main():
             ],
             dtype=np.float32,
         )
-        gt_occ = torch.from_numpy(gt_mask_zyx).cuda().unsqueeze(0)
+        gt_occ = torch.from_numpy(gt_mask_zyx).to(args.device).unsqueeze(0)
         roi_info = None
     else:
         roi_info = _compute_training_roi(
@@ -92,13 +95,13 @@ def main():
         z0, y0, x0 = [int(v) for v in roi_info["start_idx_zyx"]]
         z1, y1, x1 = [int(v) for v in roi_info["end_idx_zyx"]]
         gt_mask_roi_zyx = gt_mask_zyx[z0:z1, y0:y1, x0:x1]
-        gt_occ = torch.from_numpy(gt_mask_roi_zyx).cuda().unsqueeze(0)
+        gt_occ = torch.from_numpy(gt_mask_roi_zyx).to(args.device).unsqueeze(0)
         render_shape_zyx = tuple(int(v) for v in roi_info["roi_shape_zyx"])
         grid_origin_xyz = roi_info["roi_origin_xyz"]
 
-    vertices = torch.as_tensor(training_tetra.vertices, device="cuda", dtype=torch.float32)
-    cells = torch.as_tensor(training_tetra.cells, device="cuda", dtype=torch.long)
-    opacities = torch.ones((cells.shape[0], 1), device="cuda", dtype=torch.float32)
+    vertices = torch.as_tensor(training_tetra.vertices, device=args.device, dtype=torch.float32)
+    cells = torch.as_tensor(training_tetra.cells, device=args.device, dtype=torch.long)
+    opacities = torch.ones((cells.shape[0], 1), device=args.device, dtype=torch.float32)
 
     render_pkg = render_occ_volume_from_tetrahedra(
         vertices=vertices,
@@ -115,6 +118,7 @@ def main():
         tetra_chunk_size=args.tetra_chunk_size,
         boundary_thresh=args.boundary_thresh,
         soft_boundary_width=args.soft_boundary_width,
+        adaptive_support=args.adaptive_support,
     )
     pred_occ = render_pkg["render"]
     dice_loss = binary_dice_loss_3d(pred_occ, gt_occ)
@@ -144,6 +148,7 @@ def main():
     )
 
     summary = {
+        "device": args.device,
         "mesh": os.path.abspath(args.mesh),
         "gt_nifti": os.path.abspath(args.gt_nifti),
         "label_value": int(args.label_value),
@@ -152,12 +157,14 @@ def main():
         "source_spacing_xyz_mm": np.asarray(volume["spacing"], dtype=np.float32).tolist(),
         "render_spacing_xyz": np.asarray(spacing_xyz, dtype=np.float32).tolist(),
         "grid_origin_xyz": np.asarray(grid_origin_xyz, dtype=np.float32).tolist(),
+        "mesh_is_local": args.mesh_is_local,
         "physical_scale": float(args.physical_scale),
         "alpha": float(args.alpha),
         "halfspace_bias": float(args.halfspace_bias),
         "block_size_zyx": [int(v) for v in args.block_size],
         "tetra_chunk_size": int(args.tetra_chunk_size),
         "boundary_thresh": float(args.boundary_thresh),
+        "adaptive_support": args.adaptive_support,
         "soft_boundary_width": None if args.soft_boundary_width is None else float(args.soft_boundary_width),
         "mode": str(args.mode),
         "multiply_opacity": bool(args.multiply_opacity),

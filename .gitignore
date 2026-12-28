@@ -30,3 +30,6 @@ loss_history.jsonl
 loss_curve.png
 
 .DS_Store
+
+.venv*/
+outputs/

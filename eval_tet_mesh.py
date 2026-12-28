@@ -15,6 +15,8 @@ def evaluate_tetra_mesh_quality(
     bad_radius_ratio: float = 0.2,
     json_out: str | Path | None = None,
 ) -> dict:
+    if not 0.0 <= bad_radius_ratio <= 1.0:
+        raise ValueError("bad_radius_ratio must be in [0, 1].")
     msh_path = Path(msh_path)
     nodes, tets = read_msh(msh_path)
 
@@ -48,7 +50,10 @@ def evaluate_tetra_mesh_quality(
         "mean_ratio_p50": mr["median"],
         "radius_ratio_p05": rr["p05"],
         "radius_ratio_p50": rr["median"],
-        "radius_ratio_lt_0p2_count": int(sum(v < bad_radius_ratio for v in metric_values["radius_ratio"])),
+        "radius_ratio_lt_0p2_count": sum(v < 0.2 for v in metric_values["radius_ratio"]),
+        "zero_signed_volume_count": sum(v == 0.0 for v in metric_values["signed_volume"]),
+        "bad_radius_ratio_threshold": float(bad_radius_ratio),
+        "bad_radius_ratio_count": int(sum(v < bad_radius_ratio for v in metric_values["radius_ratio"])),
         "negative_signed_volume_count": int(negative),
     }
     if json_out is not None:

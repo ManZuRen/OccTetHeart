@@ -25,6 +25,29 @@ def _resolve_soft_boundary_width(
     return float(math.log((1.0 - safe_thresh) / safe_thresh) / safe_alpha)
 
 
+@torch.no_grad()
+def _candidate_bounds(cell_vertices, alpha, halfspace_bias, boundary_thresh, soft_boundary_width, adaptive_support):
+    lo = cell_vertices.amin(dim=1)
+    hi = cell_vertices.amax(dim=1)
+    if not adaptive_support:
+        # Compatibility with published experiments, including the old scalar heuristic.
+        width = _resolve_soft_boundary_width(alpha, boundary_thresh, soft_boundary_width)
+        return lo - width, hi + width, width
+
+    if soft_boundary_width not in (None, 0.0):
+        raise ValueError("Choose adaptive support or a fixed expansion width, not both.")
+    if not 0.0 < boundary_thresh < 0.5:
+        raise ValueError("Adaptive support requires 0 < boundary_thresh < 0.5.")
+    # For nondegenerate cells the normalized halfspaces are barycentric coordinates.
+    # Product >= eps requires each coordinate >= -k. The expanded simplex then has
+    # vertices (1+4k)*v_i - k*sum(v_j). This bounds individual (ungated) contributions.
+    k = max(0.0, halfspace_bias + math.log((1.0 - boundary_thresh) / boundary_thresh) / alpha)
+    pad_lo = k * (cell_vertices - lo[:, None]).sum(dim=1)
+    pad_hi = k * (hi[:, None] - cell_vertices).sum(dim=1)
+    width = float(torch.maximum(pad_lo, pad_hi).amax()) if lo.numel() else 0.0
+    return lo - pad_lo, hi + pad_hi, width
+
+
 def _build_tetra_halfspaces(cell_vertices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     face_vertex_ids = torch.tensor(
         [
@@ -137,6 +160,7 @@ def render_occ_volume_from_tetrahedra(
     soft_boundary_width: Optional[float] = None,
     global_gate_thresh: Optional[float] = None,
     global_gate_steepness: float = 50.0,
+    adaptive_support: bool = False,
 ) -> dict:
     if vertices.ndim != 2 or vertices.shape[-1] != 3:
         raise ValueError("vertices must have shape [N, 3].")
@@ -154,19 +178,16 @@ def render_occ_volume_from_tetrahedra(
     size_xyz = _volume_shape_to_size_xyz(volume_shape_zyx, device=device)
     block_size_z, block_size_y, block_size_x = _parse_block_size_zyx(block_size)
     block_size_xyz = torch.tensor([block_size_x, block_size_y, block_size_z], device=device, dtype=torch.long)
-    grid_shape_xyz = torch.div(size_xyz + block_size_xyz - 1, block_size_xyz, rounding_mode="floor")
+    grid_shape_z, grid_shape_y, grid_shape_x = (
+        (int(n) + b - 1) // b
+        for n, b in zip(volume_shape_zyx, (block_size_z, block_size_y, block_size_x))
+    )
 
     cell_vertices = vertices[cells]
     face_origins, inward_normals, face_scale = _build_tetra_halfspaces(cell_vertices)
-    effective_soft_width = _resolve_soft_boundary_width(
-        alpha=alpha,
-        boundary_thresh=boundary_thresh,
-        soft_boundary_width=soft_boundary_width,
+    bbox_min_xyz, bbox_max_xyz, effective_soft_width = _candidate_bounds(
+        cell_vertices, alpha, halfspace_bias, boundary_thresh, soft_boundary_width, adaptive_support
     )
-    soft_width_xyz = torch.full((1, 3), float(effective_soft_width), device=device, dtype=dtype)
-
-    bbox_min_xyz = cell_vertices.min(dim=1).values - soft_width_xyz
-    bbox_max_xyz = cell_vertices.max(dim=1).values + soft_width_xyz
     bbox_min_idx_xyz = torch.floor((bbox_min_xyz - origin_xyz) / spacing_xyz).to(torch.long)
     bbox_max_idx_xyz = torch.ceil((bbox_max_xyz - origin_xyz) / spacing_xyz).to(torch.long)
     bbox_min_idx_xyz = torch.maximum(bbox_min_idx_xyz, torch.zeros_like(bbox_min_idx_xyz))
@@ -213,11 +234,11 @@ def render_occ_volume_from_tetrahedra(
     total_pairs = int(block_count_per_tetra.sum().item())
     pair_tetra_ids = torch.repeat_interleave(
         torch.arange(selected_indices.shape[0], device=device, dtype=torch.long),
-        block_count_per_tetra,
+        block_count_per_tetra, output_size=total_pairs,
     )
     local_linear = torch.arange(total_pairs, device=device, dtype=torch.long) - torch.repeat_interleave(
         pair_offsets,
-        block_count_per_tetra,
+        block_count_per_tetra, output_size=total_pairs,
     )
 
     pair_dims_xyz = block_span_xyz[pair_tetra_ids]
@@ -228,8 +249,6 @@ def render_occ_volume_from_tetrahedra(
     offset_z = remainder - offset_y * pair_dims_xyz[:, 2]
 
     pair_block_xyz = block_min_xyz[pair_tetra_ids] + torch.stack([offset_x, offset_y, offset_z], dim=-1)
-    grid_shape_x = int(grid_shape_xyz[0].item())
-    grid_shape_y = int(grid_shape_xyz[1].item())
     block_linear = pair_block_xyz[:, 0] + grid_shape_x * (pair_block_xyz[:, 1] + grid_shape_y * pair_block_xyz[:, 2])
 
     order = torch.argsort(block_linear)
@@ -238,12 +257,12 @@ def render_occ_volume_from_tetrahedra(
     unique_block_ids, block_counts = torch.unique_consecutive(sorted_block_ids, return_counts=True)
     block_starts = torch.cumsum(block_counts, dim=0) - block_counts
 
-    unique_block_ids_cpu = unique_block_ids.detach().cpu().tolist()
-    block_counts_cpu = block_counts.detach().cpu().tolist()
-    block_starts_cpu = block_starts.detach().cpu().tolist()
-    grid_shape_z = int(grid_shape_xyz[2].item())
-
-    for block_id, block_start, block_count in zip(unique_block_ids_cpu, block_starts_cpu, block_counts_cpu):
+    blocks = torch.stack((unique_block_ids, block_starts, block_counts), dim=1).cpu().tolist()
+    coords = [
+        origin_xyz[i] + torch.arange(int(n), device=device, dtype=dtype) * spacing_xyz[i]
+        for i, n in enumerate(reversed(volume_shape_zyx))
+    ]
+    for block_id, block_start, block_count in blocks:
         bx = int(block_id % grid_shape_x)
         by = int((block_id // grid_shape_x) % grid_shape_y)
         bz = int(block_id // (grid_shape_x * grid_shape_y))
@@ -257,10 +276,7 @@ def render_occ_volume_from_tetrahedra(
         z0 = bz * block_size_z
         z1 = min(z0 + block_size_z, int(volume_shape_zyx[0]))
 
-        x_coords = origin_xyz[0] + torch.arange(x0, x1, device=device, dtype=dtype) * spacing_xyz[0]
-        y_coords = origin_xyz[1] + torch.arange(y0, y1, device=device, dtype=dtype) * spacing_xyz[1]
-        z_coords = origin_xyz[2] + torch.arange(z0, z1, device=device, dtype=dtype) * spacing_xyz[2]
-
+        x_coords, y_coords, z_coords = coords[0][x0:x1], coords[1][y0:y1], coords[2][z0:z1]
         grid_z, grid_y, grid_x = torch.meshgrid(z_coords, y_coords, x_coords, indexing="ij")
         points_xyz = torch.stack([grid_x, grid_y, grid_z], dim=-1).reshape(-1, 3)
 
@@ -294,7 +310,7 @@ def render_occ_volume_from_tetrahedra(
         "stats": {
             "num_tetrahedra": int(cells.shape[0]),
             "num_active_tetrahedra": int(selected_indices.numel()),
-            "num_nonempty_blocks": int(len(unique_block_ids_cpu)),
+            "num_nonempty_blocks": int(len(blocks)),
             "num_block_assignments": int(total_pairs),
             "alpha": float(alpha),
             "soft_boundary_width": float(effective_soft_width),
@@ -318,6 +334,7 @@ def render_htet_soft_occ_volume_torch(
     soft_boundary_width: Optional[float] = None,
     global_gate_thresh: Optional[float] = None,
     global_gate_steepness: float = 50.0,
+    adaptive_support: bool = False,
 ) -> dict:
     vertices = tets.get_vertices(lod)
     cells = tets.get_cells(lod)
@@ -339,4 +356,5 @@ def render_htet_soft_occ_volume_torch(
         soft_boundary_width=soft_boundary_width,
         global_gate_thresh=global_gate_thresh,
         global_gate_steepness=global_gate_steepness,
+        adaptive_support=adaptive_support,
     )

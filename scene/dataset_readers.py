@@ -97,13 +97,15 @@ def fetchPly(path):
 def fetchmsh(path):
     mesh = meshio.read(path)
     tetra_vertices = np.array(mesh.points, dtype=np.float32)
-    tetra_cells = None
-    for cell in mesh.cells:
-        if cell.type == "tetra":
-            tetra_cells = np.array(cell.data, dtype=np.int32)
-            break
-    if tetra_cells is None:
-        raise ValueError(f"No tetrahedra cells found in {path}")
+    # Gmsh may split a single volume into several physical/entity blocks.
+    blocks = [block.data for block in mesh.cells if block.type == "tetra" and len(block.data)]
+    if any(block.type == "tetra10" for block in mesh.cells):
+        raise ValueError(f"Convert second-order tetra10 elements to linear tetra before training: {path}")
+    if not blocks:
+        raise ValueError(f"No linear tetrahedra found in {path}")
+    tetra_cells = np.concatenate(blocks, axis=0).astype(np.int32, copy=False)
+    if not np.isfinite(tetra_vertices).all() or tetra_cells.min() < 0 or tetra_cells.max() >= len(tetra_vertices):
+        raise ValueError(f"Invalid coordinates or vertex indices in {path}")
     return BasicTetrahedra(vertices=tetra_vertices, cells=tetra_cells, colors=None)
 
 

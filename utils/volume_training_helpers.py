@@ -73,11 +73,17 @@ def _load_label_volume_compat(nifti_path: str) -> dict:
 def _build_training_tetra(mesh_path: str, volume: dict, apply_inv_direction: bool = True) -> BasicTetrahedra:
     tetra = fetchmsh(mesh_path)
     local_vertices = np.asarray(tetra.vertices, dtype=np.float32)
+    cells = np.asarray(tetra.cells, dtype=np.int32)
     if apply_inv_direction:
-        local_vertices = local_vertices @ np.asarray(volume["inv_direction"], dtype=np.float32).T
+        inverse = np.asarray(volume["inv_direction"], dtype=np.float32)
+        local_vertices = local_vertices @ inverse.T
+        # A reflected coordinate basis reverses signed volumes. Preserve the
+        # input orientation and cell IDs by swapping two local corner indices.
+        if np.linalg.det(inverse) < 0:
+            cells = cells[:, [1, 0, 2, 3]].copy()
     return BasicTetrahedra(
         vertices=local_vertices.astype(np.float32),
-        cells=np.asarray(tetra.cells, dtype=np.int32),
+        cells=cells,
         colors=tetra.colors,
     )
 
@@ -98,7 +104,10 @@ def _compute_training_roi(
     size_xyz: np.ndarray,
     spacing_xyz: np.ndarray,
     margin_units: float = 2.0,
+    z_mode: str = "gt_nonempty_slices",
 ) -> dict:
+    if z_mode not in ("gt_nonempty_slices", "union"):
+        raise ValueError(f"Unsupported loss ROI z mode: {z_mode}")
     size_xyz = np.asarray(size_xyz, dtype=np.int32)
     spacing_xyz = np.asarray(spacing_xyz, dtype=np.float32)
     full_origin_xyz = _get_centered_grid_origin_xyz(size_xyz, spacing_xyz)
@@ -135,7 +144,7 @@ def _compute_training_roi(
     end_idx_xyz = np.ceil((union_bbox_max - full_origin_xyz) / spacing_xyz).astype(np.int32) + 1
     start_idx_xyz = np.clip(start_idx_xyz, 0, size_xyz - 1)
     end_idx_xyz = np.clip(end_idx_xyz, start_idx_xyz + 1, size_xyz)
-    if valid_z_start is not None and valid_z_end is not None:
+    if z_mode == "gt_nonempty_slices" and valid_z_start is not None:
         start_idx_xyz[2] = np.int32(np.clip(valid_z_start, 0, int(size_xyz[2]) - 1))
         end_idx_xyz[2] = np.int32(np.clip(valid_z_end, int(start_idx_xyz[2]) + 1, int(size_xyz[2])))
 
@@ -158,7 +167,7 @@ def _compute_training_roi(
         "union_bbox_min_xyz": union_bbox_min.astype(np.float32),
         "union_bbox_max_xyz": union_bbox_max.astype(np.float32),
         "margin_units": float(margin_units),
-        "loss_roi_z_mode": "gt_nonempty_slices" if valid_z_start is not None else "mesh_bbox_fallback",
+        "loss_roi_z_mode": z_mode if valid_z_start is not None else "mesh_bbox_fallback",
         "loss_roi_valid_z_start": None if valid_z_start is None else int(valid_z_start),
         "loss_roi_valid_z_end": None if valid_z_end is None else int(valid_z_end),
         "loss_roi_valid_z_count": 0 if valid_z_start is None else int(valid_z_end - valid_z_start),

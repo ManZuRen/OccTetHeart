@@ -11,7 +11,6 @@ except ImportError:
     PlyData = None
     PlyElement = None
 from utils.sh_utils import RGB2SH
-from simple_knn._C import distCUDA2
 from utils.graphics_utils import BasicPointCloud, BasicTetrahedra
 from utils.general_utils import strip_symmetric, build_scaling_rotation, inverse_strip
 from scene.inn_model import DeformNetwork
@@ -1203,7 +1202,7 @@ class HierarchicalTetrahedraModel:
         # 保存当前优化器状态
         old_opt_state = None
         if self.optimizer is not None:
-            old_opt_state = self.optimizer.state_dict()
+            old_opt_state = self.optimizer.state
         
         # 重新初始化INN网络
         if hasattr(training_args, 'model_type'):
@@ -1256,14 +1255,12 @@ class HierarchicalTetrahedraModel:
             # 创建新的优化器
             self.optimizer = torch.optim.Adam(new_param_groups, lr=0.0, eps=1e-15)
             
-            # 恢复与非INN参数相关的优化器状态
-            # 注意：这只是一个简化版，实际实现可能需要更复杂的状态恢复逻辑
-            for i, pg in enumerate(non_inn_param_groups):
-                if i < len(old_param_groups):
-                    for param in pg["params"]:
-                        param_id = id(param)
-                        if param_id in old_opt_state["state"]:
-                            self.optimizer.state[param] = old_opt_state["state"][param_id]
+            # Live Adam state is keyed by Parameter. Serialized state_dict uses
+            # positional indices, which cannot be looked up with id(param).
+            for group in non_inn_param_groups:
+                for param in group["params"]:
+                    if param in old_opt_state:
+                        self.optimizer.state[param] = old_opt_state[param]
         else:
             # 如果之前没有优化器，重新完整设置
             self.training_setup(training_args)

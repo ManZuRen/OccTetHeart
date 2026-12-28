@@ -48,21 +48,40 @@ OccTetHeart uses:
 - a differentiable soft occupancy renderer based on tetrahedral half-spaces;
 - 3D Dice and L1 supervision from NIfTI label volumes;
 - non-inversion, tetrahedral quality, and boundary-surface regularization;
-- optional global similarity optimization and periodic mesh rebasing.
+- optional global translation, rotation and per-axis scaling and periodic mesh rebasing.
 
 The current paper-ready path uses `train_tet_soft_volume_rebase_nvp_global_clean.py`. The simpler trainer is retained for compatibility with the whole-heart workflow.
 
 ## Installation
 
-The reference setup uses Python 3.9, PyTorch 2.0.1, and CUDA 11.8.
+For a Linux GPU server, load a visible NVIDIA GPU, CUDA Toolkit 12.4 (including nvcc), a compatible C++ compiler, Git and Python 3.10–3.12 with venv. Run from the repository root.
 
 ```bash
-conda env create -f environment.yml
-conda activate occtetheart
-pip install ./submodules/simple-knn
+bash scripts/setup.sh
+source .venv/bin/activate
+python -m occtetheart --help
 ```
 
-Alternatively, install the packages in `requirements.txt` in an existing compatible CUDA environment. Training is CUDA-oriented; CPU execution is not intended as a practical training path.
+The script creates a project venv and installs PyTorch 2.5.1+cu124, tiny-cuda-nn v2.0 and `requirements-fit.txt`. It checks the dependencies, runs synthetic tests, then exercises CUDA gradients and a two-iteration fit with a rebase and export. No patient data is used. It leaves drivers and system packages alone. The old `environment.yml` and `requirements.txt` describe the inherited research environment. The fit workflow does not require simple-knn or Nerfstudio.
+
+- Select an interpreter or toolkit with `PYTHON=python3.11 CUDA_HOME=/usr/local/cuda-12.4 bash scripts/setup.sh`.
+- Set `TCNN_SRC` to a local recursive tiny-cuda-nn v2.0 checkout if the server cannot clone GitHub. PyPI and PyTorch wheel access or equivalent caches are still needed. Set `MAX_JOBS=2` to reduce compiler memory use.
+- For CPU checks and rendering, use `bash scripts/setup.sh --cpu-test` and `source .venv-cpu/bin/activate`. The trainers require CUDA.
+- Re-run the numerical diagnostics with `python -m tests.probe_occupancy`. See [experiment notes](EXPERIMENTS.md) before comparing to older runs.
+
+## Code map
+
+Use `python -m occtetheart COMMAND --help`. Existing script names remain available.
+
+| Command | Purpose | Relevant code |
+| --- | --- | --- |
+| fit | Fit one aligned mesh or register a template, then optimize | `train_tet_soft_volume_rebase_nvp_global_clean.py` |
+| acdc / ghd | Batch local meshes with dataset-specific naming and block sizes | `occtetheart/acdc.py` |
+| motion | Sequential frame fitting | `batch_train_motion2011_template.py` |
+| whole / whole-batch / template-batch | Workflows using the earlier trainer | `train_tet_soft_volume_rebase_nvp.py` |
+| render / dice / quality | Soft occupancy, independent geometric Dice, element quality | `render_tet_soft_volume.py`, `compute_msh_nii_geometric_dice.py`, `eval_tet_mesh.py` |
+
+Follow a case through `utils/template_registration.py` (alignment), `utils/volume_training_helpers.py` (coordinates and ROI), `scene/nvp_model.py` (deformation), `gaussian_renderer/tetra_soft_occ_grid.py` (soft occupancy), then `scene/hierarchical_tetrahedra_model.py` (regularization and rebase). The historical projection option `hashgrid` instantiates a 2D **DenseGrid** per coupling layer.
 
 ## Input
 
@@ -76,14 +95,14 @@ Provide one of the following mesh inputs:
 - `--template-msh`: a template tetrahedral mesh registered to the target before optimization;
 - `--mesh`: an already aligned tetrahedral mesh; add `--mesh-is-local` if it is already in OccTetHeart's centered training coordinates.
 
-The default template-registration scale is `0.01`.
+The default scale is `0.01`. Direct meshes must already be centered and scaled. By default their axes follow NIfTI directions. For a local mesh, including fitted output, pass `--mesh-is-local` to fit, render or dice. Keep the scale consistent across fitting (`--target-rescale`), rendering (`--physical-scale`) and geometric Dice (`--target-rescale`).
 
 ## Training
 
 Single-case reconstruction from a template:
 
 ```bash
-python train_tet_soft_volume_rebase_nvp_global_clean.py \
+python -m occtetheart fit \
   --template-msh path/to/template.msh \
   --label-nifti path/to/label.nii.gz \
   --label-value 2 \
@@ -96,7 +115,7 @@ python train_tet_soft_volume_rebase_nvp_global_clean.py \
 Training from an aligned local mesh:
 
 ```bash
-python train_tet_soft_volume_rebase_nvp_global_clean.py \
+python -m occtetheart fit \
   --mesh path/to/aligned_local_mesh.msh \
   --mesh-is-local \
   --label-nifti path/to/label.nii.gz \
@@ -121,7 +140,7 @@ The main dataset entry points are:
 Example generic batch command:
 
 ```bash
-python batch_register_and_train_template.py \
+python -m occtetheart template-batch \
   --template-msh path/to/template.msh \
   --data-root path/to/labels \
   --label-glob "**/*label.nii.gz" \

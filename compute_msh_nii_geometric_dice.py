@@ -37,6 +37,8 @@ def _load_label_volume(nifti_path: str) -> dict:
 def _read_tetra_mesh(mesh_path: str) -> tuple[np.ndarray, np.ndarray]:
     mesh = meshio.read(mesh_path)
     vertices = np.asarray(mesh.points[:, :3], dtype=np.float64)
+    if any(block.type == "tetra10" for block in mesh.cells):
+        raise ValueError(f"Convert second-order tetra10 elements to linear tetra before evaluation: {mesh_path}")
     tetra_blocks = [np.asarray(c.data, dtype=np.int64) for c in mesh.cells if c.type == "tetra"]
     if not tetra_blocks:
         raise ValueError(f"No tetra cells found in {mesh_path}.")

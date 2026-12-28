@@ -37,8 +37,9 @@ def parse_args():
     parser = ArgumentParser(
         description="Train OccTetHeart with per-tetra half-space 3D occupancy rendering and periodically bake the current NVP deformation into a new tetra mesh."
     )
-    parser.add_argument("--mesh", type=str, default=None, help=SUPPRESS)
-    parser.add_argument("--template-msh", type=str, default=None, help="Template tetra mesh (.msh) to register to --label-nifti before training.")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--mesh", type=str, help="Pre-aligned, centered and scaled tetrahedral mesh.")
+    inputs.add_argument("--template-msh", type=str, default=None, help="Template tetra mesh (.msh) to register to --label-nifti before training.")
     parser.add_argument("--label-nifti", type=str, required=True, help="Input label NIfTI.")
     parser.add_argument("--label-value", type=int, default=2, help="Foreground label value. Use 1 for an already-binary mask.")
     parser.add_argument("--model-path", "-m", type=str, default="./output_soft_volume_rebase", help="Experiment root directory.")
@@ -64,6 +65,7 @@ def parse_args():
         help="Block size used by the 3D tetra occupancy renderer.",
     )
     parser.add_argument("--tetra-chunk-size", type=int, default=128, help="Tetrahedra processed per block chunk.")
+    parser.add_argument("--adaptive-support", action="store_true", help="Use per-cell bounds for --boundary-thresh instead of a scalar padding.")
     parser.add_argument("--boundary-thresh", type=float, default=1e-4, help="Outside-threshold used to derive soft-boundary AABB expansion.")
     parser.add_argument("--soft-boundary-width", type=float, default=None, help="Explicit AABB expansion width in world units. Overrides --boundary-thresh.")
     parser.add_argument(
@@ -79,11 +81,11 @@ def parse_args():
     parser.add_argument("--binary-thresh", type=float, default=0.5, help="Threshold used for hard Dice export.")
     parser.add_argument("--lambda-volume-dice", type=float, default=1.0, help="Weight of the 3D Dice loss.")
     parser.add_argument("--lambda-volume-l1", type=float, default=0.5, help="Weight of the L1 loss on the rendered occupancy volume.")
-    parser.add_argument("--save-every", type=int, default=200, help="Iterations between metric snapshots.")
+    parser.add_argument("--save-every", type=int, default=200, help="Compatibility argument. Metrics are recorded every iteration.")
     parser.add_argument("--checkpoint-every", type=int, default=1000, help="Iterations between checkpoints. Set <= 0 to disable.")
     parser.add_argument("--save-final-volume", action="store_true", help="Export final soft/hard occupancy volumes as NIfTI/NPY.")
     parser.add_argument("--rebase-every", type=int, default=100, help="Bake the current NVP deformation into the tetra base mesh every N iterations.")
-    parser.add_argument("--mesh-is-local", action="store_true", help=SUPPRESS)
+    parser.add_argument("--mesh-is-local", action="store_true", help="Mesh axes already match the local voxel grid.")
 
     parser.add_argument("--registration-labels", nargs="+", type=float, default=None, help="Label values used for template ICP. Defaults to --label-value.")
     parser.add_argument("--target-rescale", type=float, default=0.01, help="Scale applied to NIfTI spacing for registration target points.")
@@ -178,7 +180,8 @@ def _prepare_training_mesh(args, model_path: str) -> tuple[str, bool, Optional[d
         f"[register] template={Path(args.template_msh).resolve()} aligned_mesh={out_msh} "
         f"mean={summary['mean_nn']:.5f} p90={summary['p90_nn']:.5f} scale={summary['icp_scale']:.6f}"
     )
-    return str(out_msh), False, summary
+    # Registration targets are centered, scaled points in NIfTI direction space.
+    return str(out_msh), not args.mesh_is_local, summary
 
 
 def _forward_soft_volume_occ(args, tets, volume_shape_zyx, spacing_xyz, grid_origin_xyz):
@@ -196,6 +199,7 @@ def _forward_soft_volume_occ(args, tets, volume_shape_zyx, spacing_xyz, grid_ori
         tetra_chunk_size=args.tetra_chunk_size,
         boundary_thresh=args.boundary_thresh,
         soft_boundary_width=args.soft_boundary_width,
+        adaptive_support=args.adaptive_support,
         global_gate_thresh=args.global_gate_thresh,
         global_gate_steepness=args.global_gate_steepness,
     )
@@ -310,6 +314,8 @@ def main():
         raise RuntimeError("train_tet_soft_volume_rebase_nvp.py currently requires CUDA because OccTetHeart model initialization uses CUDA tensors.")
     torch.cuda.reset_peak_memory_stats()
     torch.cuda.synchronize()
+    if not np.isfinite(args.target_rescale) or args.target_rescale <= 0:
+        raise ValueError("--target-rescale must be finite and positive.")
     if args.tetra_chunk_size <= 0:
         raise ValueError("--tetra-chunk-size must be positive.")
     if min(args.block_size) <= 0:
@@ -330,18 +336,22 @@ def main():
     model_path, tb_writer = _prepare_output_dir(args.model_path, output_args)
     model_path = os.path.abspath(model_path)
     total_iterations = int(opt.iterations)
+    if total_iterations <= 0:
+        raise ValueError("--iterations must be positive.")
     rebase_dir = Path(model_path) / "rebased_meshes"
     rebase_dir.mkdir(parents=True, exist_ok=True)
 
     volume = _load_label_volume_compat(args.label_nifti)
-    training_mesh_path, apply_inv_direction, registration_summary = _prepare_training_mesh(args, model_path)
     label_zyx = np.asarray(volume["array"], dtype=np.float32)
     if int(args.label_value) >= 0:
         gt_mask_zyx = (label_zyx == float(args.label_value)).astype(np.float32)
     else:
         gt_mask_zyx = (label_zyx > 0.0).astype(np.float32)
 
-    spacing_xyz = _get_scaled_spacing_xyz(volume, scale=0.01)
+    if not gt_mask_zyx.any():
+        raise ValueError(f"Empty foreground for --label-value {args.label_value} in {args.label_nifti}.")
+    training_mesh_path, apply_inv_direction, registration_summary = _prepare_training_mesh(args, model_path)
+    spacing_xyz = _get_scaled_spacing_xyz(volume, scale=args.target_rescale)
     training_tetra = _build_training_tetra(training_mesh_path, volume, apply_inv_direction=apply_inv_direction)
     roi_info = _compute_training_roi(
         training_tetra,
@@ -392,6 +402,7 @@ def main():
     loss_history = []
     rebase_history = []
     ema_loss = 0.0
+    final_hard_dice_args = _final_hard_dice_render_args(args)
     last_render_stats = None
     with torch.no_grad():
         init_pred_pkg = _forward_soft_volume_occ(
@@ -403,12 +414,20 @@ def main():
         )
         init_pred_occ = init_pred_pkg["render"]
         init_dice_loss, init_l1_loss, init_occ_loss = _compute_occ_losses(init_pred_occ, gt_occ, args)
-        init_hard_dice_score_roi = _hard_dice_from_occ(init_pred_occ, gt_occ, args.binary_thresh)
+        init_eval_pkg = _forward_soft_volume_occ(
+            final_hard_dice_args,
+            tets,
+            tuple(int(v) for v in roi_info["roi_shape_zyx"]),
+            spacing_xyz,
+            roi_info["roi_origin_xyz"],
+        )
+        init_hard_dice_score_roi = _hard_dice_from_occ(init_eval_pkg["render"], gt_occ, args.binary_thresh)
+        del init_eval_pkg
         init_full_volume_hard_dice_score = None
         if args.save_final_volume:
             init_gt_occ_full = torch.from_numpy(gt_mask_zyx).cuda().unsqueeze(0)
             init_full_pred_pkg = _forward_soft_volume_occ(
-                args,
+                final_hard_dice_args,
                 tets,
                 gt_mask_zyx.shape,
                 spacing_xyz,
@@ -419,6 +438,7 @@ def main():
                 init_gt_occ_full,
                 args.binary_thresh,
             )
+            del init_gt_occ_full, init_full_pred_pkg
         init_snapshot = {
             "iteration": 0,
             "total_loss": float(init_occ_loss.item()),
@@ -470,6 +490,8 @@ def main():
             spacing_xyz,
             roi_info["roi_origin_xyz"],
         )
+        if pred_pkg["stats"]["num_active_tetrahedra"] == 0:
+            raise RuntimeError("No tetrahedra in the training ROI. Check alignment, units and mesh coordinates.")
         pred_occ = pred_pkg["render"]
         dice_loss, l1_loss, occ_loss = _compute_occ_losses(pred_occ, gt_occ, args)
 
@@ -491,6 +513,8 @@ def main():
             surface_smooth_loss = torch.tensor(0.0, device="cuda")
 
         loss = occ_loss + reg_loss + quality_loss + surface_smooth_loss
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"Non-finite loss at iteration {iteration}. Inspect element quality and coordinates.")
         loss.backward()
         _sanitize_gradients(tets)
         tets.optimizer.step()
@@ -584,7 +608,6 @@ def main():
 
     final_mesh_path = Path(model_path) / "tetra_final_soft_volume_rebase.msh"
     _export_current_tetra_mesh(tets, final_mesh_path, tets.current_lod_depth)
-    final_hard_dice_args = _final_hard_dice_render_args(args)
 
     with torch.no_grad():
         final_roi_pred_pkg = _forward_soft_volume_occ(
@@ -610,6 +633,7 @@ def main():
         "mesh": os.path.abspath(training_mesh_path),
         "input_mesh": None if args.mesh is None else os.path.abspath(args.mesh),
         "template_msh": None if args.template_msh is None else os.path.abspath(args.template_msh),
+        "target_rescale": float(args.target_rescale),
         "mesh_apply_inv_direction": bool(apply_inv_direction),
         "registration": registration_summary,
         "label_nifti": os.path.abspath(args.label_nifti),
@@ -643,9 +667,12 @@ def main():
         "sharpness_schedule": str(args.sharpness_schedule),
         "alpha_schedule": f"hold_first_half_then_{args.sharpness_schedule}",
         "halfspace_bias_schedule": f"hold_first_half_then_{args.sharpness_schedule}",
+        "initial_hard_dice_alpha": float(final_hard_dice_args.alpha),
+        "initial_hard_dice_halfspace_bias": float(final_hard_dice_args.halfspace_bias),
         "final_hard_dice_alpha": float(final_hard_dice_args.alpha),
         "final_hard_dice_halfspace_bias": float(final_hard_dice_args.halfspace_bias),
         "boundary_thresh": float(args.boundary_thresh),
+        "adaptive_support": args.adaptive_support,
         "soft_boundary_width": None if args.soft_boundary_width is None else float(args.soft_boundary_width),
         "resolved_soft_boundary_width": None if last_render_stats is None else float(last_render_stats["soft_boundary_width"]),
         "render_mode": str(args.render_mode),
@@ -678,13 +705,14 @@ def main():
 
     if args.save_final_volume:
         gt_occ_full = torch.from_numpy(gt_mask_zyx).cuda().unsqueeze(0)
-        final_pred_pkg = _forward_soft_volume_occ(
-            final_hard_dice_args,
-            tets,
-            gt_mask_zyx.shape,
-            spacing_xyz,
-            roi_info["full_origin_xyz"],
-        )
+        with torch.no_grad():
+            final_pred_pkg = _forward_soft_volume_occ(
+                final_hard_dice_args,
+                tets,
+                gt_mask_zyx.shape,
+                spacing_xyz,
+                roi_info["full_origin_xyz"],
+            )
         final_outputs = _save_final_volume_outputs(
             model_path,
             volume,

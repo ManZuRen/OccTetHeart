@@ -93,6 +93,8 @@ def _build_train_cmd(args: argparse.Namespace, centered_mesh: Path, label_nifti:
         "--mesh",
         str(centered_mesh.resolve()),
         "--mesh-is-local",
+        "--target-rescale",
+        str(args.coordinate_scale),
         "--label-nifti",
         str(label_nifti.resolve()),
         "--label-value",

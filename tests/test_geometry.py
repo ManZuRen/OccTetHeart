@@ -1,0 +1,132 @@
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import meshio
+import nibabel as nib
+import numpy as np
+import torch
+
+from eval_tet_mesh import evaluate_tetra_mesh_quality
+from gaussian_renderer.tetra_soft_occ_grid import render_occ_volume_from_tetrahedra as render
+from scene.dataset_readers import fetchmsh
+from scene.nvp_model import NVPSimplified
+from scene.hierarchical_tetrahedra_model import HierarchicalTetrahedraModel
+from utils.volume_training_helpers import _build_training_tetra, _compute_training_roi, _load_label_volume_compat
+from utils.template_registration import label_boundary_direction_points
+
+torch.set_num_threads(1)
+
+
+class Geometry(unittest.TestCase):
+    def test_block_support(self):
+        v = torch.tensor([[4., 0, 0], [14, 0, 0], [4, 10, 0], [4, 0, 10]], requires_grad=True)
+        cells = torch.tensor([[0, 1, 2, 3]])
+
+        def sample(block, adaptive):
+            out = render(v, cells, (12, 12, 16), (1.,)*3, mode="max", block_size=(block,)*3,
+                         soft_boundary_width=0., adaptive_support=adaptive)["render"]
+            grad = torch.autograd.grad(out[0, 2, 2, 3], v)[0]
+            return out, grad
+
+        reference, ref_grad = sample(16, False)
+        clipped, _ = sample(4, False)
+        fixed, grad = sample(4, True)
+        self.assertGreater(float((clipped-reference).abs().max()), 0.16)
+        self.assertGreater(ref_grad.abs().sum().item(), 0.1)
+        torch.testing.assert_close(fixed, reference, rtol=0, atol=1e-4)
+        torch.testing.assert_close(grad, ref_grad)
+
+    def test_anisotropic_grid(self):
+        v = torch.tensor([[0., 0, 0], [0.8, 0, 0], [0, 0.5, 0], [0, 0, 1.2], [-0.4, 0, 0]])
+        c = torch.tensor([[0, 1, 2, 3], [0, 2, 4, 3]])
+        args = v, c, (13, 9, 25), (.09, .1, .2), (-.9, -.15, -.5)
+        full = render(*args, block_size=32, mode="max", soft_boundary_width=0.)["render"]
+        tiled = render(*args, block_size=(4, 3, 5), tetra_chunk_size=1, mode="max", adaptive_support=True)["render"]
+        torch.testing.assert_close(full, tiled, rtol=0, atol=1e-4)
+
+    def test_inverse_nonidentity(self):
+        torch.manual_seed(5)
+        m = NVPSimplified(3, 4, 8, 6, device="cpu").double()
+        with torch.no_grad():
+            for layer in m.layers1:
+                layer.map_st[0].mlp[-1].weight.normal_(std=0.1)
+        feat = torch.randn(4, dtype=torch.double)
+        x = torch.randn(11, 3, dtype=torch.double, requires_grad=True)
+        y = m(feat, x)
+        self.assertFalse(torch.allclose(x, y))
+        restored = m.inverse(feat, y)
+        torch.testing.assert_close(restored, x, rtol=0, atol=1e-10)
+        torch.testing.assert_close(torch.autograd.grad(restored.sum(), x)[0], torch.ones_like(x))
+
+    def test_rebase_adam(self):
+        model = HierarchicalTetrahedraModel.__new__(HierarchicalTetrahedraModel)
+        model._xyz = torch.nn.Parameter(torch.ones(2, 3))
+        model.inn_network = torch.nn.Linear(3, 3)
+        model.optimizer = torch.optim.Adam([dict(params=[model._xyz], name="xyz")])
+        model._xyz.sum().backward()
+        model.optimizer.step()
+        model.reset_inn(SimpleNamespace(embedding_dim=4))
+        self.assertEqual(model.optimizer.state[model._xyz]["step"].item(), 1)
+
+    def test_multiblock(self):
+        mesh = meshio.Mesh(np.vstack([np.zeros(3), np.eye(3), -np.ones(3)]),
+                           [("tetra", [[0, 1, 2, 3]]), ("tetra", [[0, 1, 3, 4]])])
+        with patch("scene.dataset_readers.meshio.read", return_value=mesh):
+            self.assertEqual(fetchmsh("mock.msh").cells.tolist(), [[0, 1, 2, 3], [0, 1, 3, 4]])
+
+    def test_roi(self):
+        mask = np.zeros((9, 9, 9))
+        mask[4, 4, 4] = 1
+        args = (SimpleNamespace(vertices=[[0, 0, -3], [0, 0, 3]]), mask, [9]*3, [1.]*3)
+        self.assertEqual(_compute_training_roi(*args, margin_units=0)["roi_shape_zyx"][0], 1)
+        self.assertEqual(_compute_training_roi(*args, margin_units=0, z_mode="union")["roi_shape_zyx"][0], 7)
+
+    def test_mesh_and_volume(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "sample.msh"
+            nii = Path(d) / "label.nii.gz"
+            a = np.zeros((10, 12, 14), dtype=np.uint8)
+            a[1:9, 1:9, 1:9] = 2
+            nib.save(nib.Nifti1Image(a, np.diag([-2., 3., 5., 1.])), nii)
+            np.testing.assert_allclose(label_boundary_direction_points(nii, [-1], .01),
+                                       label_boundary_direction_points(nii, [2], .01))
+            volume = _load_label_volume_compat(nii)
+            xyz = np.vstack([np.zeros(3), np.eye(3)])
+            meshio.write_points_cells(path, xyz, [("tetra", [[0, 1, 2, 3]])], file_format="gmsh22", binary=True)
+            local = _build_training_tetra(path, volume)
+            np.testing.assert_allclose(local.vertices, xyz * [-1, 1, 1])
+            np.testing.assert_equal(local.cells, [[1, 0, 2, 3]])
+            np.testing.assert_allclose(_build_training_tetra(path, volume, False).vertices, xyz)
+            stats = evaluate_tetra_mesh_quality(path, bad_radius_ratio=0.99)
+            self.assertEqual(stats["radius_ratio_lt_0p2_count"], 0)
+            self.assertEqual(stats["bad_radius_ratio_count"], 1)
+
+    def test_render_round_trip(self):
+        import json
+        from render_tet_soft_volume import main
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            affine = np.diag([-2., 3., 4., 1.])
+            mask = np.zeros((9, 11, 13), dtype=np.uint8)
+            mask[4, 5, 6] = 2
+            nii = path / "labels.nii.gz"
+            nib.save(nib.Nifti1Image(mask, affine), nii)
+            msh = path / "input.msh"
+            points = np.vstack([np.zeros(3), .16 * np.eye(3)]) - .03
+            meshio.write_points_cells(msh, points, [("tetra", [[0, 1, 2, 3]])], file_format="gmsh")
+            for full in ([], ["--render-full-volume"]):
+                argv = ["render", "--gt-nifti", str(nii), "--mesh", str(msh), "--mesh-is-local",
+                        "--output-dir", temp, "--device", "cpu", "--adaptive-support", *full]
+                with patch("sys.argv", argv):
+                    main()
+            files = list(path.glob("*/render_summary.json"))
+            self.assertEqual(len(files), 2)
+            for f in files:
+                result = json.loads(f.read_text())
+                out = nib.load(result["pred_mask_final_nifti"])
+                self.assertEqual(out.shape, mask.shape)
+                np.testing.assert_allclose(out.affine, affine)
+                self.assertEqual(out.get_fdata()[4, 5, 6], 1)

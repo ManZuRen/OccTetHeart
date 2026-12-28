@@ -72,7 +72,7 @@ def label_boundary_direction_points_with_z_bounds(
 
     mask = np.zeros(label.shape, dtype=bool)
     for value in labels:
-        mask |= np.isclose(label, float(value))
+        mask |= (label > 0.0) if float(value) < 0 else np.isclose(label, float(value))
     eroded = ndimage.binary_erosion(mask, structure=ndimage.generate_binary_structure(3, 1), border_value=0)
     boundary = mask & ~eroded
     vox_xyz = np.argwhere(boundary).astype(np.float64)

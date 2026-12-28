@@ -369,7 +369,15 @@ def read_msh(path: Path):
         size_t_bytes = int(fmt[2]) if len(fmt) > 2 else 8
     if binary:
         if not version.startswith("4."):
-            raise ValueError("Binary Gmsh 2.x is not supported; use Gmsh 4.x binary or ASCII")
+            if not version.startswith("2."):
+                raise ValueError(f"Unsupported binary Gmsh version {version}")
+            # Registration writes binary Gmsh 2.2. meshio uses zero-based indices.
+            import meshio
+            mesh = meshio.read(path)
+            nodes = dict(enumerate(mesh.points.tolist()))
+            tets = [tuple(row[:4]) for block in mesh.cells if block.type.startswith("tetra")
+                    for row in block.data.tolist()]
+            return nodes, tets
         return parse_msh4_binary(path, size_t_bytes)
     return parse_msh_ascii(path, version)
 

@@ -3,7 +3,6 @@ import torch
 from torch import masked_select, nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
-import tinycudann as tcnn
 
 
 
@@ -74,39 +73,25 @@ class CouplingLayer(nn.Module):
         if perm_matrix is not None:
             self.register_buffer("inverse_perm", perm_matrix.transpose(1,2))
 
-    def forward(self, F , y):
-        yp = (self.perm @ y.unsqueeze(-1)).squeeze(-1)
-        
-        # F_y1 = torch.cat([F, self.projection(yp[..., self.mask.squeeze().bool()])], dim=-1)
-        # print(F.shape)
-        # print(self.projection(yp[..., self.mask.squeeze().bool()]).shape)
+    def _scale_shift(self, features, permuted):
+        unchanged = permuted[..., self.mask.squeeze().bool()]
         if self.projection is not None:
-            F_y1 = torch.cat([F, self.projection(yp[..., self.mask.squeeze().bool()])], dim=-1)
-        else:
-            F_y1 = torch.cat([F, yp[..., self.mask.squeeze().bool()]], dim=-1)
-        
-        st = self.map_st(F_y1)
+            unchanged = self.projection(unchanged)
+        st = self.map_st(torch.cat([features, unchanged], dim=-1))
+        scale, shift = st.split(1, dim=-1)
+        return scale.clamp(-5, 5), shift
 
-        s, t = torch.split(st, split_size_or_sections=1, dim=-1)
-        s = torch.clamp(s, min=-5, max=5)
+    def forward(self, F, y):
+        yp = (self.perm @ y.unsqueeze(-1)).squeeze(-1)
+        s, t = self._scale_shift(F, yp)
         xp = yp * self.mask + (1 - self.mask) * ((yp - t) * torch.exp(-s))
-        x = (self.inverse_perm @ xp.unsqueeze(-1)).squeeze(-1)
-        
-
-
-        return x
+        return (self.inverse_perm @ xp.unsqueeze(-1)).squeeze(-1)
 
     def inverse(self, F, x):
-        x1 = x * self.mask
-
-        F_x1 = torch.cat([F, self.projection(x[..., self.mask.squeeze().bool()])], dim=-1)
-        st = self.map_st(F_x1)
-        s, t = torch.split(st, split_size_or_sections=1, dim=-1)
-        s = torch.clamp(s, min=-5, max=5)
-        y = x1 + (1 - self.mask) * (x * torch.exp(s) + t)
-
-
-        return y
+        xp = (self.perm @ x.unsqueeze(-1)).squeeze(-1)
+        s, t = self._scale_shift(F, xp)
+        yp = xp * self.mask + (1 - self.mask) * (xp * torch.exp(s) + t)
+        return (self.inverse_perm @ yp.unsqueeze(-1)).squeeze(-1)
 
 
 class MLP(nn.Module):
@@ -299,84 +284,19 @@ class NVPSimplified(nn.Module):
         else:
             return func(*args, **kwargs)
 
-    # def invert_affine(self, a, b, c, d, tx, ty, zeros, ones):
-    #     determinant = a * d - b * c
-
-    #     inverse_determinant = 1.0 / determinant
-
-    #     inverted_a = d * inverse_determinant
-    #     inverted_b = -b * inverse_determinant
-    #     inverted_c = -c * inverse_determinant
-    #     inverted_d = a * inverse_determinant
-    #     inverted_tx = (b * ty - d * tx) * inverse_determinant
-    #     inverted_ty = (c * tx - a * ty) * inverse_determinant
-
-    #     return torch.cat([inverted_a, inverted_b, inverted_tx,
-    #                       inverted_c, inverted_d, inverted_ty,
-    #                       zeros, zeros, ones], dim=-1).reshape(*a.shape[:-1], 3, 3)
-
-    # def get_affine(self, theta, inverse=False):
-    #     """
-    #     expands the 5 parameters into 3x3 affine transformation matrix
-    #     :param theta (..., 5)
-    #     :returns mat (..., 3, 3)
-    #     """
-    #     angle = theta[..., 0:1]
-    #     scale1 = torch.exp(theta[..., 1:2])
-    #     scale2 = torch.exp(theta[..., 3:4])
-    #     cos = torch.cos(angle)
-    #     sin = torch.sin(angle)
-    #     a = cos * scale1
-    #     b = -sin * scale1
-    #     c = sin * scale2
-    #     d = cos * scale2
-    #     tx = theta[..., 2:3]
-    #     ty = theta[..., 4:5]
-    #     zeros = torch.zeros_like(a)
-    #     ones = torch.ones_like(a)
-    #     if inverse:
-    #         return self.invert_affine(a, b, c, d, tx, ty, zeros, ones)
-    #     else:
-    #         return torch.cat([a, b, tx, c, d, ty, zeros, zeros, ones], dim=-1).reshape(*theta.shape[:-1], 3, 3)
-
-    # def _affine_input(self, t, x, inverse=False):
-    #     depth = x[..., -1]  # [n_imgs, n_pts, n_samples]
-    #     net_in = torch.stack([t[..., None].repeat(1, *x.shape[1:3]), depth], dim=-1)
-    #     affine = self.get_affine(self.affine_mlp(net_in), inverse=inverse)  # [n_imgs, n_pts, n_samples, 3, 3]
-    #     xy = x[..., :2]
-    #     xy = apply_homography(affine, xy)
-    #     x = torch.cat([xy, depth[..., None]], dim=-1)
-    #     return x
-
     def forward(self, feat, x):
-
-        y = x
-        if feat.dim() == 1:
-            feat = feat[None,...]
-        # if self.affine:
-        #     y = self._affine_input(t, y)
-        for i in self.layer_idx:
-            feat_i = self.code_projectors[i](feat)
-            feat_expand = self._expand_features(feat, y)
-            l1 = self.layers1[i]
-            # y = l1(y)
-
-            # y = l1(feat_expand,y)
-            y = self._call(l1, feat_expand, y)
-        return y
-    
-    
+        # Keep code_projectors in the state dict for existing checkpoints.
+        # The trained forward map conditions directly on the shared code.
+        features = self._expand_features(feat.unsqueeze(0) if feat.ndim == 1 else feat, x)
+        for layer in self.layers1:
+            x = self._call(layer, features, x)
+        return x
 
     def inverse(self, feat, y):
-        x = y
-        for i in reversed(self.layer_idx):
-            feat_i = self.code_projectors[i](feat)
-            feat_i = self._expand_features(feat_i, x)
-            l1 = self.layers1[i]
-            x, _ = self._call(l1.inverse, feat_i, x)
-        # if self.affine:
-        #     x = self._affine_input(t, x, inverse=True)
-        return x
+        features = self._expand_features(feat.unsqueeze(0) if feat.ndim == 1 else feat, y)
+        for layer in reversed(self.layers1):
+            y = self._call(layer.inverse, features, y)
+        return y
 
 
 class BaseProjectionLayer(nn.Module):
@@ -527,6 +447,7 @@ class HashGridLayer(nn.Module):
         self.in_dim = 2 
         self.out_dim = proj_dims
         if use_tcnn:
+            import tinycudann as tcnn
             self.model = tcnn.Encoding(
                     n_input_dims=self.in_dim,
                     encoding_config={
