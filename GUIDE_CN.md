@@ -23,7 +23,7 @@ CUDA_VISIBLE_DEVICES=0 python -m occtetheart demo --output-root "$D" --fit --ite
 # 仅生成数据（无 GPU）：去掉 --fit，可使用相同的后续 prepare/render/dice 命令
 ```
 
-合成实验默认使用 `--case tube`：336 个顶点、1152 个四面体、贯通内腔，具有弯曲、扭转、截面变化和局部隆起；默认关闭全局变换，不做 ICP，以检验局部非刚性拟合。原始简单盒子用 `--case box`（48 个四面体、27 个顶点，仅整体缩放加平移，默认开启全局变换）。两种案例的目标均为二值体素（标签 1），NIfTI 带非零物理原点、旋转与反射方向。输出 `source_local.msh`、`source_world.msh`、`target_local.msh`、`target.nii.gz` 及拟合目录 `fit/`。
+合成实验默认使用 `--case tube`：336 个顶点、1152 个四面体、贯通内腔，具有弯曲、扭转、截面变化和局部隆起；默认开启全局变换，不做 ICP，同时优化整体与局部形变。原始简单盒子用 `--case box`（48 个四面体、27 个顶点，仅整体缩放加平移，默认开启全局变换）。两种案例的目标均为二值体素（标签 1），NIfTI 带非零物理原点、旋转与反射方向。输出 `source_local.msh`、`source_world.msh`、`target_local.msh`、`target.nii.gz` 及拟合目录 `fit/`。
 
 ## 2. 坐标契约：不要混淆坐标变换与配准
 
@@ -88,7 +88,7 @@ python -m occtetheart dice --mesh "$RUN/tetra_final_world.msh" --mesh-space worl
 | vertex / hybrid | 关闭 NVP、直接优化点 / 同时优化点和 NVP；旧脚本的默认保持 vertex |
 | alpha / alpha-final, halfspace-bias / halfspace-bias-final | 占据过渡和偏置调度，可通过 sharpness-start-fraction 指定初始保持比例 |
 | render-mode、block-size Z Y X、tetra-chunk-size | 聚合、分块、显存控制；adaptive-support 以单元阈值扩充候选范围，非精确截断 |
-| loss-roi-z-mode | 完整标注用 union，稀疏切片用 gt_nonempty_slices（不能处理任意缺失切片） |
+| loss-roi-z-mode | 完整标注可用 full（全 NIfTI 域）或 union（并集包围盒裁剪）；稀疏切片用 gt_nonempty_slices（不能处理任意缺失切片） |
 | rebase-every | 将当前形变写入参考顶点、重置网络；连接关系不变 |
 | lambda-volume-dice / lambda-volume-l1 / lambda_quality / lambda_relu_tet / lambda_surface_smooth | 图像监督、质量、翻转、表面正则 |
 | tetra_initial_local.msh / tetra_final_soft_volume_rebase.msh / tetra_final_world.msh | 初始、最终拟合坐标、最终真实物理坐标 |
@@ -136,10 +136,10 @@ python -m occtetheart visualize --run-dir "$RUN"
 ```bash
 D="$ROOT/outputs/tube_$(date +%Y%m%d_%H%M%S)"
 CUDA_VISIBLE_DEVICES=0 python -m occtetheart demo --case tube \
-    --output-root "$D" --fit --iterations 300 --snapshot-every 5
+    --output-root "$D" --fit --iterations 300 --snapshot-every 1
 ```
 
-初始和每个保存帧都是真实当前网格：第 0 帧来自模型初始化状态，后续是实际 optimizer.step 后、Rebase 前的网格，最后一帧是最终网格。不会对起终点插值。自动生成 `optimization.mp4`（需 ffmpeg，否则 GIF）、`trajectory/iter_*.msh`、`trajectory_dice.json`。视频左侧为网格与目标体素中心，右侧切片为四面体的独立几何硬占据（橙：漏拟合，蓝：多拟合，绿：重合）；其中 Dice 为独立几何硬 Dice，不是训练中的软 Dice。可用 `python -m occtetheart video --run-dir "$RUN"` 重新生成。旧实验没有保存轨迹时不能恢复逐迭代真实视频，需重跑时加 `--snapshot-every 5`。一般拟合默认关闭轨迹导出以节省空间；视频渲染针对小型案例，真实病人全分辨率逐帧占据计算较慢。
+初始和每个保存帧都是真实当前网格：第 0 帧来自模型初始化状态，后续是实际 optimizer.step 后、Rebase 前的网格，最后一帧是最终网格。不会对起终点插值。自动生成 `optimization.mp4`（需 ffmpeg，否则 GIF）、`trajectory/iter_*.msh`、`trajectory_dice.json`。视频左侧为网格与目标体素中心，右侧切片为四面体的独立几何硬占据（橙：漏拟合，蓝：多拟合，绿：重合）；其中 Dice 为独立几何硬 Dice，不是训练中的软 Dice。可用 `python -m occtetheart video --run-dir "$RUN"` 重新生成。旧实验没有保存轨迹时不能恢复逐迭代真实视频，需重跑时加 `--snapshot-every 1`。一般拟合默认关闭轨迹导出以节省空间；视频渲染针对小型案例，真实病人全分辨率逐帧占据计算较慢。
 
 ### 管状案例：联合粗到细调度
 
@@ -148,7 +148,9 @@ CUDA_VISIBLE_DEVICES=0 python -m occtetheart demo --case tube \
 ```bash
 python -m occtetheart demo --case tube --output-root "$ROOT/outputs/tube_schedule_$(date +%Y%m%d_%H%M%S)" \
     --fit --iterations 300 --rebase-every 100 --mode nvp \
-    --lambda-quality 0.1 --lambda-quality-final 1.0 --quality-ramp-start 0.25 --snapshot-every 5
+    --lambda-quality 0.1 --lambda-quality-final 1.0 --quality-ramp-start 0.25 --snapshot-every 1
 ```
 
 `--mode vertex` 为旧代码实际优化模式的对照；其余条件保持一致。通用 fit 使用 `--lambda_quality` / `--lambda_quality_final`、`--quality-schedule linear`、`--quality-ramp-start 0.25`、`--sharpness-start-fraction 0` 显式开启调度。未指定新参数的历史调用继续使用原阶跃质量权重与前半固定的占据调度。权重及损失均记入 loss_history.jsonl。
+
+管状 demo 现默认 `--global-transform --loss-roi-z-mode full --snapshot-every 1`：全 NIfTI 体素域参与 Dice/L1 监督，Rebase 时不裁剪；仍启用空间分块。NIfTI 视野外没有采样点，因此不声称能对视野外网格提供直接占据惩罚；真实稀疏标注不要默认把未标注区域当背景。每次迭代保存真实网格，视频显示固定全轨迹视角、几何 Dice、FP/FN、预测/GT 体素数比、四面体绝对体积和相对初始比以及负体积单元数，方便发现膨胀、坍缩和突然拟合。默认 12 FPS，`--video-fps 6` 可减慢播放。全体积的 L1 平均分母随域增大而改变；独立 FP/FN 权重未改动。

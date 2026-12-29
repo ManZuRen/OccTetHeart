@@ -69,8 +69,8 @@ def parse_args():
         help="Block size used by the 3D tetra occupancy renderer.",
     )
     parser.add_argument("--tetra-chunk-size", type=int, default=512, help="Tetrahedra processed per block chunk.")
-    parser.add_argument("--loss-roi-z-mode", choices=("gt_nonempty_slices", "union"), default="gt_nonempty_slices",
-                        help="Use union for complete volumes with known background beyond the annotated slices.")
+    parser.add_argument("--loss-roi-z-mode", choices=("gt_nonempty_slices", "union", "full"), default="gt_nonempty_slices",
+                        help="Full evaluates all NIfTI voxels; union crops to mesh+label bbox; gt_nonempty_slices uses labelled Z extent.")
     parser.add_argument("--adaptive-support", action="store_true", help="Use per-cell bounds for --boundary-thresh instead of a scalar padding.")
     parser.add_argument("--boundary-thresh", type=float, default=1e-4, help="Outside-threshold used to derive soft-boundary AABB expansion.")
     parser.add_argument("--soft-boundary-width", type=float, default=0.0, help="Explicit AABB expansion width in world units. Overrides --boundary-thresh.")

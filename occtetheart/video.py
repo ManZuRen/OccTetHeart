@@ -1,4 +1,4 @@
-"""Render actual saved optimization snapshots; no interpolated vertices."""
+"""Render actual post-step meshes with independent occupancy and volume diagnostics."""
 import argparse
 import json
 from pathlib import Path
@@ -21,7 +21,7 @@ def make_video(run, fps=12):
     meta=json.loads((run/"training_summary.json").read_text())
     paths=sorted((run/"trajectory").glob("iter_*.msh"))
     if len(paths)<2:
-        raise ValueError("No optimization trajectory. Rerun fit with --snapshot-every 5.")
+        raise ValueError("No optimization trajectory. Rerun fit with --snapshot-every 1.")
     gtpath=run/"gt_mask.nii.gz"
     ref=load_volume(gtpath if gtpath.exists() else meta["label_nifti"])
     gt=foreground(ref["array"],[1 if gtpath.exists() else meta["label_value"]]).transpose(2,1,0)
@@ -31,30 +31,69 @@ def make_video(run, fps=12):
     xyz=(np.argwhere(gt)-center)*ref["spacing"]
     if not len(xyz):
         raise ValueError("Empty target")
+    lo,hi=xyz.min(0),xyz.max(0)
     if len(xyz)>6000:
         xyz=xyz[np.random.default_rng(42).choice(len(xyz),6000,replace=False)]
-    first=meshio.read(paths[0])
-    last=meshio.read(paths[-1])
-    all_pts=np.concatenate([first.points/scale,last.points/scale,xyz],axis=0)
-    lo,hi=all_pts.min(0),all_pts.max(0)
     mid=np.rint(np.median(np.argwhere(gt),axis=0)).astype(int)
+    axes=(2,1)
+    gslices=[np.take(gt,mid[a],axis=a).T for a in axes]
+    gcount=int(gt.sum())
+    records=[]
+    slices=[]
+    initial_abs_volume=None
+    # Analyze each saved state before rendering, so camera/axes do not move when the
+    # mesh grows or collapses; use full trajectory bounds, not merely endpoints.
+    for path in paths:
+        mesh=meshio.read(path)
+        cells=mesh.get_cells_type("tetra")
+        pts=mesh.points
+        lo=np.minimum(lo,(pts/scale).min(0))
+        hi=np.maximum(hi,(pts/scale).max(0))
+        pred=rasterize_tets(pts,cells,ref["size_xyz"],spacing)
+        tp=int((gt & pred).sum())
+        pc=int(pred.sum())
+        signed=np.linalg.det(pts[cells[:,1:]]-pts[cells[:,0,None]])/6
+        abs_volume=float(np.abs(signed).sum())
+        if initial_abs_volume is None:
+            initial_abs_volume=abs_volume
+        if initial_abs_volume<=0:
+            raise ValueError("Initial mesh has zero volume")
+        records.append(dict(iteration=int(path.stem.split("_")[-1]),geometric_dice=2*tp/(gcount+pc),
+                            pred_voxels=pc,gt_voxels=gcount,false_positive_voxels=pc-tp,false_negative_voxels=gcount-tp,
+                            occupancy_volume_ratio=pc/gcount,tet_abs_volume_ratio=abs_volume/initial_abs_volume,
+                            negative_tets=int((signed<0).sum()),zero_tets=int((signed==0).sum())))
+        slices.append([np.take(pred,mid[a],axis=a).T.copy() for a in axes])
+    (run/"trajectory_dice.json").write_text(json.dumps(records,indent=2))
     pad=max((hi-lo).max()*.08,.01)
-    fig=plt.figure(figsize=(12,6),dpi=120,layout="constrained")
-    ax=fig.add_subplot(1,2,1,projection="3d")
-    ax2=fig.add_subplot(2,2,2)
-    ax3=fig.add_subplot(2,2,4)
+    fig=plt.figure(figsize=(14,7),dpi=120,layout="constrained")
+    grid=fig.add_gridspec(2,3,width_ratios=(1.45,1,1))
+    ax=fig.add_subplot(grid[:,0],projection="3d")
+    ax2=fig.add_subplot(grid[0,1])
+    ax3=fig.add_subplot(grid[0,2])
+    curve=fig.add_subplot(grid[1,1:])
+    ratio_ax=curve.twinx()
+    it=np.array([r["iteration"] for r in records])
+    dice_vals=np.array([r["geometric_dice"] for r in records])
+    occ_ratio=np.array([r["occupancy_volume_ratio"] for r in records])
+    tet_ratio=np.array([r["tet_abs_volume_ratio"] for r in records])
+    curve.plot(it,dice_vals,color="#168bba",alpha=.8,label="Geometric Dice")
+    ratio_ax.plot(it,occ_ratio,color="#d88422",label="Occupied voxels / GT")
+    ratio_ax.plot(it,tet_ratio,color="#8b5bb8",label="Sum |tet volume| / initial",linestyle="--")
+    curve.set(xlim=(it[0],max(it[-1],it[0]+1)),ylim=(0,1.02),xlabel="Optimizer iteration",ylabel="Dice")
+    ratio_ax.set_ylim(0,max(1.1,float(max(occ_ratio.max(),tet_ratio.max()))*1.06))
+    ratio_ax.set_ylabel("Volume ratio")
+    curve.grid(alpha=.2)
+    curve.legend(loc="upper left",fontsize=8)
+    ratio_ax.legend(loc="upper right",fontsize=8)
+    marker=curve.axvline(it[0],color="#263849",lw=1)
+    cursor,=curve.plot([it[0]],[dice_vals[0]],"o",color="#168bba")
     writer=FFMpegWriter(fps=fps,codec="libx264",extra_args=["-pix_fmt","yuv420p"]) if shutil.which("ffmpeg") else PillowWriter(fps=fps)
     video=run/("optimization.mp4" if shutil.which("ffmpeg") else "optimization.gif")
-    records=[]
     with writer.saving(fig,str(video),120):
         for i,path in enumerate(paths):
             mesh=meshio.read(path)
-            cells=mesh.get_cells_type("tetra")
-            pred=rasterize_tets(mesh.points,cells,ref["size_xyz"],spacing)
-            dice=2*int((gt & pred).sum())/int(gt.sum()+pred.sum())
-            iteration=int(path.stem.split("_")[-1])
-            records.append(dict(iteration=iteration,geometric_dice=dice))
             v,f=surface(mesh)
+            r=records[i]
             ax.clear()
             ax.scatter(*xyz.T,color="#e8a241",s=2,alpha=.14,depthshade=False)
             ax.add_collection3d(Poly3DCollection(v[f]/scale,facecolor="#278fc0",edgecolor="#184961",linewidth=.25,alpha=.42))
@@ -63,23 +102,25 @@ def make_video(run, fps=12):
             ax.view_init(elev=25,azim=-55)
             ax.set_axis_off()
             ax.set_title("Deformed mesh + target voxel centers")
-            for a,axis,name in ((ax2,2,"Axial"),(ax3,1,"Coronal")):
+            for a,axis,name,g,p in zip((ax2,ax3),axes,("Axial","Coronal"),gslices,slices[i]):
                 a.clear()
-                g,p=np.take(gt,mid[axis],axis).T,np.take(pred,mid[axis],axis).T
                 rgb=np.zeros((*g.shape,3))+.06
                 rgb[g & ~p]=[.94,.55,.14]
                 rgb[p & ~g]=[.12,.60,.92]
                 rgb[g & p]=[.31,.78,.51]
                 dims=[j for j in range(3) if j!=axis]
                 a.imshow(rgb,origin="lower",aspect=ref["spacing"][dims[1]]/ref["spacing"][dims[0]])
-                a.set_title(f"{name}  |  target-only / prediction-only / overlap",fontsize=9)
+                a.set_title(f"{name} | orange FN / blue FP / green TP",fontsize=9)
                 a.axis("off")
-            fig.suptitle(f"Iteration {iteration:04d} / {meta['iterations']}  |  geometric Dice {dice:.4f}",fontsize=16)
-            # Repeat endpoints only for readability, not interpolated states.
+            marker.set_xdata([r["iteration"],r["iteration"]])
+            cursor.set_data([r["iteration"]],[r["geometric_dice"]])
+            fig.suptitle(
+                f"Iteration {r['iteration']:04d} / {meta['iterations']}  |  Dice {r['geometric_dice']:.4f}  |  "
+                f"FP {r['false_positive_voxels']}  FN {r['false_negative_voxels']}  |  negative tets {r['negative_tets']}",
+                fontsize=14)
             for _ in range(fps if i in (0,len(paths)-1) else 1):
                 writer.grab_frame()
     plt.close(fig)
-    (run/"trajectory_dice.json").write_text(json.dumps(records,indent=2))
     print(f"[ok] video={video} frames={len(paths)} geometric_dice={records[0]['geometric_dice']:.4f}->{records[-1]['geometric_dice']:.4f}")
     return video
 

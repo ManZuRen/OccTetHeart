@@ -70,7 +70,7 @@ def _compute_training_roi(
     margin_units: float = 2.0,
     z_mode: str = "gt_nonempty_slices",
 ) -> dict:
-    if z_mode not in ("gt_nonempty_slices", "union"):
+    if z_mode not in ("gt_nonempty_slices", "union", "full"):
         raise ValueError(f"Unsupported loss ROI z mode: {z_mode}")
     size_xyz = np.asarray(size_xyz, dtype=np.int32)
     spacing_xyz = np.asarray(spacing_xyz, dtype=np.float32)
@@ -108,7 +108,10 @@ def _compute_training_roi(
     end_idx_xyz = np.ceil((union_bbox_max - full_origin_xyz) / spacing_xyz).astype(np.int32) + 1
     start_idx_xyz = np.clip(start_idx_xyz, 0, size_xyz - 1)
     end_idx_xyz = np.clip(end_idx_xyz, start_idx_xyz + 1, size_xyz)
-    if z_mode == "gt_nonempty_slices" and valid_z_start is not None:
+    if z_mode == "full":
+        start_idx_xyz = np.zeros(3, dtype=np.int32)
+        end_idx_xyz = size_xyz.copy()
+    elif z_mode == "gt_nonempty_slices" and valid_z_start is not None:
         start_idx_xyz[2] = np.int32(np.clip(valid_z_start, 0, int(size_xyz[2]) - 1))
         end_idx_xyz[2] = np.int32(np.clip(valid_z_end, int(start_idx_xyz[2]) + 1, int(size_xyz[2])))
 
@@ -131,7 +134,7 @@ def _compute_training_roi(
         "union_bbox_min_xyz": union_bbox_min.astype(np.float32),
         "union_bbox_max_xyz": union_bbox_max.astype(np.float32),
         "margin_units": float(margin_units),
-        "loss_roi_z_mode": z_mode if valid_z_start is not None else "mesh_bbox_fallback",
+        "loss_roi_z_mode": z_mode if z_mode == "full" or valid_z_start is not None else "mesh_bbox_fallback",
         "loss_roi_valid_z_start": None if valid_z_start is None else int(valid_z_start),
         "loss_roi_valid_z_end": None if valid_z_end is None else int(valid_z_end),
         "loss_roi_valid_z_count": 0 if valid_z_start is None else int(valid_z_end - valid_z_start),

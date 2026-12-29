@@ -15,7 +15,7 @@ from gaussian_renderer.tetra_soft_occ_grid import render_occ_volume_from_tetrahe
 from scene.dataset_readers import fetchmsh
 from scene.nvp_model import NVPSimplified
 from scene.hierarchical_tetrahedra_model import HierarchicalTetrahedraModel
-from utils.volume_training_helpers import _build_training_tetra, _compute_training_roi, _load_label_volume_compat
+from utils.volume_training_helpers import _build_training_tetra, _compute_training_roi, _load_label_volume_compat, _compute_occ_losses
 from utils.template_registration import label_boundary_direction_points
 
 torch.set_num_threads(1)
@@ -84,6 +84,23 @@ class Geometry(unittest.TestCase):
         args = (SimpleNamespace(vertices=[[0, 0, -3], [0, 0, 3]]), mask, [9]*3, [1.]*3)
         self.assertEqual(_compute_training_roi(*args, margin_units=0)["roi_shape_zyx"][0], 1)
         self.assertEqual(_compute_training_roi(*args, margin_units=0, z_mode="union")["roi_shape_zyx"][0], 7)
+        full = _compute_training_roi(*args, margin_units=0, z_mode="full")
+        np.testing.assert_array_equal(full["roi_shape_zyx"], [9,9,9])
+        np.testing.assert_array_equal(full["start_idx_zyx"], [0,0,0])
+        np.testing.assert_array_equal(full["end_idx_zyx"], [9,9,9])
+        np.testing.assert_array_equal(full["roi_origin_xyz"], full["full_origin_xyz"])
+        self.assertEqual(full["loss_roi_z_mode"], "full")
+        # An occupied voxel outside the old cropped domain must receive a gradient.
+        pred=torch.zeros((1,9,9,9))
+        pred[0,0,0,0]=.5
+        pred[0,4,4,4]=.5
+        pred.requires_grad_()
+        gt=torch.tensor(mask,dtype=torch.float32)[None]
+        _,_,loss=_compute_occ_losses(pred,gt,SimpleNamespace(lambda_volume_dice=1.,lambda_volume_l1=.5))
+        grad=torch.autograd.grad(loss,pred)[0]
+        self.assertGreater(float(grad[0,0,0,0]),0.)
+        self.assertLess(float(grad[0,4,4,4]),0.)
+
 
     def test_mesh_and_volume(self):
         with tempfile.TemporaryDirectory() as d:
