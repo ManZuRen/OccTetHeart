@@ -63,8 +63,9 @@ def compute_jacobians_grad(outputs,inputs,grads):
 
 
 class CouplingLayer(nn.Module):
-    def __init__(self, map_st, projection, mask, perm_matrix):
+    def __init__(self, map_st, projection, mask, perm_matrix, axes=None):
         super().__init__()
+        self._axes = axes
         self.map_st = map_st # MLP
         self.projection = projection
         # mask = torch.tensor([[1.0,1.0,0.0]]).cuda()
@@ -73,21 +74,48 @@ class CouplingLayer(nn.Module):
         if perm_matrix is not None:
             self.register_buffer("inverse_perm", perm_matrix.transpose(1,2))
 
+    def _load_from_state_dict(self, *args, **kwargs):
+        super()._load_from_state_dict(*args, **kwargs)
+        # Loaded buffers can differ from the randomly chosen constructor axes.
+        self._axes = None
+        if self.perm is not None and self.mask.flatten().tolist() == [1, 1, 0]:
+            matrix = self.perm.detach().cpu().reshape(3, 3)
+            axes = matrix.argmax(1)
+            if sorted(axes.tolist()) == [0, 1, 2] and torch.equal(matrix, torch.eye(3)[axes]):
+                self._axes = tuple(axes.tolist())
+
     def _scale_shift(self, features, permuted):
         unchanged = permuted[..., self.mask.squeeze().bool()]
+        return self._condition(features, unchanged)
+
+    def _condition(self, features, unchanged):
         if self.projection is not None:
             unchanged = self.projection(unchanged)
         st = self.map_st(torch.cat([features, unchanged], dim=-1))
         scale, shift = st.split(1, dim=-1)
         return scale.clamp(-5, 5), shift
 
+    def _axis_transform(self, features, xyz, inverse):
+        # For a permutation and mask [1,1,0], only the third permuted axis
+        # changes. Avoid two batched 3x3 matmuls and a CUDA boolean gather.
+        i, j, k = self._axes
+        coords = list(xyz.unbind(-1))
+        s, t = self._condition(features, torch.stack((coords[i], coords[j]), dim=-1))
+        s, t = s.squeeze(-1), t.squeeze(-1)
+        coords[k] = coords[k] * torch.exp(s) + t if inverse else (coords[k] - t) * torch.exp(-s)
+        return torch.stack(coords, dim=-1)
+
     def forward(self, F, y):
+        if getattr(self, "_axes", None) is not None:
+            return self._axis_transform(F, y, False)
         yp = (self.perm @ y.unsqueeze(-1)).squeeze(-1)
         s, t = self._scale_shift(F, yp)
         xp = yp * self.mask + (1 - self.mask) * ((yp - t) * torch.exp(-s))
         return (self.inverse_perm @ xp.unsqueeze(-1)).squeeze(-1)
 
     def inverse(self, F, x):
+        if getattr(self, "_axes", None) is not None:
+            return self._axis_transform(F, x, True)
         xp = (self.perm @ x.unsqueeze(-1)).squeeze(-1)
         s, t = self._scale_shift(F, xp)
         yp = xp * self.mask + (1 - self.mask) * (xp * torch.exp(s) + t)
@@ -223,7 +251,7 @@ class NVPSimplified(nn.Module):
 
             self._initialize_mlp_last_layer(map_st)
 
-            self.layers1.append(CouplingLayer(map_st, proj, mask1[None],perm_matrix=perm_matrix))
+            self.layers1.append(CouplingLayer(map_st, proj, mask1[None], perm_matrix=perm_matrix, axes=tuple(permutation.tolist())))
 
             # get code projector
             if len(code_proj_hidden_size) == 0:

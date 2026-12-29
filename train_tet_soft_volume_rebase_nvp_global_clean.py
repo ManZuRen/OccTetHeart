@@ -1,5 +1,6 @@
 import json
 import os
+import random
 import time
 from argparse import ArgumentParser, Namespace, SUPPRESS
 from pathlib import Path
@@ -267,7 +268,7 @@ class GlobalAnisotropicTransform(torch.nn.Module):
     def rotation_matrix(self) -> torch.Tensor:
         q = self.normalized_quaternion()
         w, x, y, z = q.unbind()
-        two = torch.tensor(2.0, dtype=q.dtype, device=q.device)
+        two = 2.0
         return torch.stack(
             [
                 torch.stack([1.0 - two * (y * y + z * z), two * (x * y - z * w), two * (x * z + y * w)]),
@@ -343,11 +344,29 @@ def _global_transform_lrs(optimizer: torch.optim.Optimizer) -> dict:
     }
 
 
+def _tet_regularizers(vertices, cells, opt, quality_weight, zero):
+    """Same signed triple product for inversion and RMS edge quality."""
+    if opt.lambda_relu_tet <= 0 and quality_weight <= 0:
+        return zero, zero
+    a, b, c, d = vertices[cells].unbind(1)
+    ab, ac, ad = b-a, c-a, d-a
+    signed = (torch.cross(ab, ac, dim=1) * ad).sum(1) / 6.0
+    inversion = opt.lambda_relu_tet * torch.relu(-signed).mean() if opt.lambda_relu_tet > 0 else zero
+    if quality_weight <= 0:
+        return inversion, zero
+    # Keep the original signed numerator, epsilon and RMS normalization.
+    edges = torch.stack((ab, ac, ad, c-b, d-b, d-c), dim=1)
+    rms = edges.square().sum(2).mean(1).sqrt()
+    ratio = 8.48528137423857 * signed / (rms**3 + 1e-10)
+    quality = quality_weight * torch.relu(opt.quality_threshold - ratio).square().mean()
+    return inversion, quality
+
+
 def _global_transform_regularization(transform: Optional[GlobalAnisotropicTransform], args) -> torch.Tensor:
     if transform is None:
         return torch.tensor(0.0, device="cuda")
 
-    loss = torch.tensor(0.0, dtype=transform.translation.dtype, device=transform.translation.device)
+    loss = transform.translation.new_zeros(())
     if float(args.lambda_global_translation) > 0.0:
         loss = loss + float(args.lambda_global_translation) * torch.mean(transform.translation**2)
     if float(args.lambda_global_rotation) > 0.0:
@@ -362,12 +381,16 @@ def _global_transform_summary(transform: Optional[GlobalAnisotropicTransform]) -
     if transform is None:
         return None
     with torch.no_grad():
+        values = torch.cat([v.flatten() for v in (
+            transform.initial_center, transform.center, transform.translation,
+            transform.normalized_quaternion(), transform.scale_xyz()
+        )]).float().tolist()
         return {
-            "initial_center_xyz": transform.initial_center.detach().cpu().numpy().astype(np.float32).tolist(),
-            "center_xyz": transform.center.detach().cpu().numpy().astype(np.float32).tolist(),
-            "translation_xyz": transform.translation.detach().cpu().numpy().astype(np.float32).tolist(),
-            "quaternion_wxyz": transform.normalized_quaternion().detach().cpu().numpy().astype(np.float32).tolist(),
-            "scale_xyz": transform.scale_xyz().detach().cpu().numpy().astype(np.float32).tolist(),
+            "initial_center_xyz": values[:3],
+            "center_xyz": values[3:6],
+            "translation_xyz": values[6:9],
+            "quaternion_wxyz": values[9:13],
+            "scale_xyz": values[13:16],
             "scale_min": float(transform.scale_min),
             "scale_max": float(transform.scale_max),
         }
@@ -379,9 +402,11 @@ def _export_current_tetra_mesh_with_global(
     lod: int,
     global_transform: Optional[GlobalAnisotropicTransform],
     source_mesh=None,
+    vertices=None,
 ):
     with torch.no_grad():
-        vertices = tets.get_vertices(lod)
+        if vertices is None:
+            vertices = tets.get_vertices(lod)
         if global_transform is not None:
             vertices = global_transform(vertices)
         vertices_np = vertices.detach().cpu().numpy().astype(np.float64)
@@ -446,10 +471,10 @@ def _forward_soft_volume_occ(args, tets, volume_shape_zyx, spacing_xyz, grid_ori
     return render_occ_volume_from_tetrahedra(
         vertices=vertices,
         cells=tets.get_cells(lod),
-        opacities=tets.get_opacities(lod),
+        opacities=tets.get_opacities(lod) if args.multiply_opacity else None,
         volume_shape_zyx=volume_shape_zyx,
-        voxel_spacing_xyz=np.asarray(spacing_xyz, dtype=np.float32),
-        grid_origin_xyz=np.asarray(grid_origin_xyz, dtype=np.float32),
+        voxel_spacing_xyz=spacing_xyz,
+        grid_origin_xyz=grid_origin_xyz,
         alpha=args.alpha,
         halfspace_bias=args.halfspace_bias,
         mode=args.render_mode,
@@ -626,6 +651,9 @@ def main():
     args, pipe, opt = parse_args()
     if not torch.cuda.is_available():
         raise RuntimeError("train_tet_soft_volume_rebase_nvp.py currently requires CUDA because OccTetHeart model initialization uses CUDA tensors.")
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
     torch.cuda.reset_peak_memory_stats()
     torch.cuda.synchronize()
     if not np.isfinite(args.target_rescale) or args.target_rescale <= 0:
@@ -711,7 +739,8 @@ def main():
     _configure_deformation(tets, args.deformation_mode)
     global_transform = _create_global_transform(args, training_tetra)
     _add_global_transform_to_optimizer(tets.optimizer, global_transform, args)
-    _setup_full_boundary_surface_regularizer(tets, lod=0)
+    if opt.lambda_surface_smooth > 0:
+        _setup_full_boundary_surface_regularizer(tets, lod=0)
     reinit_args = _build_reinit_args(pipe, opt)
     reinit_args.deformation_mode = args.deformation_mode
     print(f"[deformation] mode={args.deformation_mode} reference_trainable={tets._xyz.requires_grad} "
@@ -837,14 +866,32 @@ def main():
         snapshot_dir.mkdir(exist_ok=True)
         _export_current_tetra_mesh_with_global(tets,snapshot_dir/"iter_000000.msh",tets.current_lod_depth,global_transform,source_mesh)
     profile_steps = max(0, int(os.environ.get("OCC_PROFILE_STEPS", "0")))
+    voxel_spacing = torch.as_tensor(spacing_xyz, device=gt_occ.device, dtype=torch.float32)
+    roi_origin = torch.as_tensor(roi_info["roi_origin_xyz"], device=gt_occ.device, dtype=torch.float32)
+    zero = gt_occ.new_zeros((), dtype=torch.float32)
+    pending_snapshot = None
+    # Record on the current stream without a blocking sync per phase.
+    sample_every = int(os.environ.get("OCC_SAMPLE_EVERY", "0"))
+    samples = []
+    torch.cuda.synchronize()
+    iterations_start = time.perf_counter()
     for iteration in progress_bar:
         profile_this = iteration <= profile_steps
         phase_times = {}
         if profile_this:
             torch.cuda.synchronize()
+        events = None
+        if sample_every > 0 and iteration > 5 and (iteration-6) % sample_every == 0:
+            events = {}
+            samples.append(events)
+            events["start"] = torch.cuda.Event(enable_timing=True)
+            events["start"].record()
         phase_start = time.perf_counter()
         def profile_mark(name):
             nonlocal phase_start
+            if events is not None:
+                events[name] = torch.cuda.Event(enable_timing=True)
+                events[name].record()
             if profile_this:
                 torch.cuda.synchronize()
                 now = time.perf_counter()
@@ -862,86 +909,88 @@ def main():
         render_vertices = tets.get_vertices(tets.current_lod_depth)
         root_vertices = render_vertices if tets.current_lod_depth == 0 else tets.get_vertices(0)
         profile_mark("deform")
+        # The next pre-step mesh is the preceding post-step mesh. Flush
+        # before any update. Rebase and final frames are handled immediately.
+        if pending_snapshot is not None:
+            _export_current_tetra_mesh_with_global(tets, pending_snapshot, tets.current_lod_depth,
+                                                   global_transform, source_mesh, vertices=render_vertices)
+            pending_snapshot = None
+        profile_mark("mesh_snapshot")
         pred_pkg = _forward_soft_volume_occ(
             train_render_args,
             tets,
             tuple(int(v) for v in roi_info["roi_shape_zyx"]),
-            spacing_xyz,
-            roi_info["roi_origin_xyz"],
+            voxel_spacing,
+            roi_origin,
             global_transform=global_transform,
             vertices=render_vertices,
         )
         if pred_pkg["stats"]["num_active_tetrahedra"] == 0:
             raise RuntimeError("No tetrahedra in the training ROI. Check alignment, units and mesh coordinates.")
         pred_occ = pred_pkg["render"]
-        dice_loss, l1_loss, occ_loss = _compute_occ_losses(pred_occ, gt_occ, args)
-
         profile_mark("occupancy")
-        reg_loss = torch.tensor(0.0, device="cuda")
-        if opt.lambda_relu_tet > 0.0:
-            reg_loss = reg_loss + opt.lambda_relu_tet * tets.signed_volume_tet_loss(vertices=root_vertices)
-
-        quality_weight = _scheduled_quality_weight(args,opt,iteration,total_iterations)
-        if quality_weight > 0.0:
-            quality_loss = quality_weight * tets.compute_quality_loss(threshold=opt.quality_threshold, vertices=root_vertices)
-        else:
-            quality_loss = torch.tensor(0.0, device="cuda")
+        dice_loss, l1_loss, occ_loss = _compute_occ_losses(pred_occ, gt_occ, args)
+        profile_mark("dice_l1")
+        quality_weight = _scheduled_quality_weight(args, opt, iteration, total_iterations)
+        reg_loss, quality_loss = _tet_regularizers(root_vertices, tets.level_cells[0], opt, quality_weight, zero)
+        profile_mark("tet_quality_flip")
 
         surface_smooth_weight = float(opt.lambda_surface_smooth) * (1.0 + 5.0*float(iteration) / float(total_iterations))
         if surface_smooth_weight > 0.0:
             surface_disp_lap_loss = tets.compute_boundary_displacement_laplacian_loss(lod=0, vertices=root_vertices)
             surface_coord_lap_loss = tets.compute_boundary_laplacian_loss(lod=0, vertices=root_vertices)
-            surface_dihedral_loss = tets.compute_boundary_dihedral_preservation_loss(lod=0, vertices=root_vertices)
+            surface_dihedral_loss = (tets.compute_boundary_dihedral_preservation_loss(lod=0, vertices=root_vertices)
+                                     if opt.lambda_surface_dihedral != 0 else zero)
             surface_smooth_loss = surface_smooth_weight * (
                 surface_disp_lap_loss
                 + 0.1 * surface_coord_lap_loss
                 + float(opt.lambda_surface_dihedral) * surface_dihedral_loss
             )
         else:
-            surface_disp_lap_loss = torch.tensor(0.0, device="cuda")
-            surface_coord_lap_loss = torch.tensor(0.0, device="cuda")
-            surface_dihedral_loss = torch.tensor(0.0, device="cuda")
-            surface_smooth_loss = torch.tensor(0.0, device="cuda")
-
-        global_reg_loss = _global_transform_regularization(global_transform, args)
+            surface_disp_lap_loss = surface_coord_lap_loss = surface_dihedral_loss = surface_smooth_loss = zero
+        profile_mark("surface")
+        global_reg_loss = (_global_transform_regularization(global_transform, args)
+                           if global_transform is not None else zero)
 
         loss = occ_loss + reg_loss + quality_loss + surface_smooth_loss + global_reg_loss
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Non-finite loss at iteration {iteration}. Inspect element quality and coordinates.")
         profile_mark("regularizers")
         loss.backward()
+        profile_mark("backward")
         if args.deformation_mode != "vertex" and (iteration == 1 or (iteration-1) % args.rebase_every == 0 or iteration == total_iterations):
             norm = _nvp_gradient_norm(tets)
             nvp_gradient_checks.append({"iteration": iteration, "norm": norm})
             print(f"[nvp-gradient] iter={iteration} norm={norm:.6g}", flush=True)
         _sanitize_gradients(tets)
+        profile_mark("sanitize_clip")
         tets.optimizer.step()
         tets.optimizer.zero_grad(set_to_none=True)
 
-        profile_mark("backward_adam")
-        if args.snapshot_every>0 and (iteration==1 or iteration%args.snapshot_every==0 or iteration==total_iterations):
-            _export_current_tetra_mesh_with_global(tets,snapshot_dir/f"iter_{iteration:06d}.msh",tets.current_lod_depth,global_transform,source_mesh)
-
-        profile_mark("mesh_snapshot")
+        profile_mark("adam")
+        if args.snapshot_every > 0 and (iteration == 1 or iteration % args.snapshot_every == 0 or iteration == total_iterations):
+            path = snapshot_dir / f"iter_{iteration:06d}.msh"
+            if iteration == total_iterations or iteration % args.rebase_every == 0:
+                _export_current_tetra_mesh_with_global(tets, path, tets.current_lod_depth, global_transform, source_mesh)
+            else:
+                pending_snapshot = path
+        profile_mark("immediate_snapshot")
         with torch.no_grad():
-            soft_dice_score = 1.0 - float(dice_loss.item())
-            ema_loss = 0.4 * float(loss.item()) + 0.6 * ema_loss
+            metrics = dict(total_loss=loss, occ_loss=occ_loss, dice_loss=dice_loss,
+                           l1_loss=l1_loss, quality_loss=quality_loss, surface_smooth_loss=surface_smooth_loss,
+                           surface_disp_lap_loss=surface_disp_lap_loss, surface_coord_lap_loss=surface_coord_lap_loss,
+                           surface_dihedral_loss=surface_dihedral_loss, reg_loss=reg_loss, global_reg_loss=global_reg_loss)
+            values = dict(zip(metrics, torch.stack([v.reshape(()) for v in metrics.values()]).tolist()))
+            soft_dice_score = 1.0 - values["dice_loss"]
+            ema_loss = 0.4 * values["total_loss"] + 0.6 * ema_loss
             snapshot = {
                 "iteration": int(iteration),
-                "total_loss": float(loss.item()),
-                "occ_loss": float(occ_loss.item()),
-                "dice_loss": float(dice_loss.item()),
-                "soft_dice_score": float(soft_dice_score),
-                "l1_loss": float(l1_loss.item()),
-                "quality_loss": float(quality_loss.item()),
+                **values,
+                "soft_dice_score": soft_dice_score,
                 "quality_weight": quality_weight,
-                "surface_smooth_loss": float(surface_smooth_loss.item()),
                 "surface_smooth_weight": float(surface_smooth_weight),
-                "surface_disp_lap_loss": float(surface_disp_lap_loss.item()),
-                "surface_coord_lap_loss": float(surface_coord_lap_loss.item()),
-                "surface_dihedral_loss": float(surface_dihedral_loss.item()),
-                "reg_loss": float(reg_loss.item()),
-                "global_reg_loss": float(global_reg_loss.item()),
+                **{k: pred_pkg["stats"].get(k) for k in ("num_block_assignments", "pair_voxels",
+                    "num_pair_batches", "checkpoint_pair_batches")},
                 "num_active_tetrahedra": int(pred_pkg["stats"]["num_active_tetrahedra"]),
                 "num_nonempty_blocks": int(pred_pkg["stats"]["num_nonempty_blocks"]),
                 "alpha": float(train_render_args.alpha),
@@ -988,7 +1037,7 @@ def main():
                     "Blocks": snapshot["num_nonempty_blocks"],
                     "Tets": snapshot["num_active_tetrahedra"],
                     "Rebase": snapshot["rebase_count"],
-                }
+                }, refresh=False
             )
 
             if args.checkpoint_every > 0 and iteration % int(args.checkpoint_every) == 0:
@@ -1018,6 +1067,7 @@ def main():
                 )
                 roi_info = rebase_event["roi_info"]
                 gt_occ = rebase_event["gt_occ"]
+                roi_origin = torch.as_tensor(roi_info["roi_origin_xyz"], device=gt_occ.device, dtype=torch.float32)
                 training_tetra = rebase_event["baked_tetra"]
                 rebase_history.append(
                     {
@@ -1046,6 +1096,15 @@ def main():
                   + f" blocks={pred_pkg['stats']['num_nonempty_blocks']} pairs={pred_pkg['stats']['num_block_assignments']} "
                   f"pair_batches={pred_pkg['stats']['num_pair_batches']} backend={pred_pkg['stats']['occupancy_backend']}", flush=True)
 
+    torch.cuda.synchronize()
+    iterations_sec = time.perf_counter() - iterations_start
+    sampled_ms = {}
+    for events in samples:
+        previous = events["start"]
+        for name, event in list(events.items())[1:]:
+            sampled_ms[name] = sampled_ms.get(name, 0.) + previous.elapsed_time(event) / len(samples)
+            previous = event
+    print(f"[timing] iterations_sec={iterations_sec:.4f} ms_per_step={1000*iterations_sec/total_iterations:.3f}")
     final_mesh_path = Path(model_path) / "tetra_final_soft_volume_rebase.msh"
     _export_current_tetra_mesh_with_global(tets, final_mesh_path, tets.current_lod_depth, global_transform, source_mesh)
     world_mesh_path = Path(model_path) / "tetra_final_world.msh"
@@ -1170,6 +1229,10 @@ def main():
         "rebase_every": int(args.rebase_every),
         "rebase_count": int(len(rebase_history)),
         "rebase_history": rebase_history,
+        "sampled_phase_ms": sampled_ms,
+        "sample_count": len(samples),
+        "iterations_sec": iterations_sec,
+        "ms_per_step": 1000 * iterations_sec / total_iterations,
         "training_loop_wall_time_sec": training_loop_wall_time_sec,
         "total_wall_time_sec": total_wall_time_sec,
         "final_total_loss": float(loss_history[-1]["total_loss"]) if loss_history else None,

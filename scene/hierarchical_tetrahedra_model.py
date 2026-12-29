@@ -517,16 +517,18 @@ class HierarchicalTetrahedraModel:
         dst = edges[:, 1]
 
         neighbor_sum = torch.zeros_like(vertices)
-        degree = torch.zeros((vertices.shape[0], 1), dtype=vertices.dtype, device=vertices.device)
-        ones = torch.ones((edges.shape[0], 1), dtype=vertices.dtype, device=vertices.device)
-
         neighbor_sum.index_add_(0, src, vertices[dst])
         neighbor_sum.index_add_(0, dst, vertices[src])
-        degree.index_add_(0, src, ones)
-        degree.index_add_(0, dst, ones)
-
         boundary_ids = self.boundary_vertex_indices
-        boundary_degree = degree[boundary_ids].clamp_min(1.0)
+        key = (id(edges), edges._version, id(boundary_ids), boundary_ids._version, vertices.shape[0], vertices.dtype)
+        if getattr(self, "_degree_key", None) != key:
+            degree = vertices.new_zeros((vertices.shape[0], 1))
+            ones = vertices.new_ones((edges.shape[0], 1))
+            degree.index_add_(0, src, ones)
+            degree.index_add_(0, dst, ones)
+            self._degree_cache = (edges, boundary_ids, degree[boundary_ids].clamp_min(1.0))
+            self._degree_key = key
+        boundary_degree = self._degree_cache[-1]
         boundary_mean = neighbor_sum[boundary_ids] / boundary_degree
         return ((vertices[boundary_ids] - boundary_mean) ** 2).sum(dim=1).mean()
 
@@ -570,9 +572,16 @@ class HierarchicalTetrahedraModel:
         initial_vertices = self.boundary_initial_vertices.to(device=vertices.device, dtype=vertices.dtype)
 
         current_normals = face_normals(vertices[faces])
-        initial_normals = face_normals(initial_vertices[faces]).detach()
+        # The reference changes when rebase replaces boundary_initial_vertices.
+        key = (id(initial_vertices), initial_vertices._version, id(faces), faces._version,
+               id(face_pairs), face_pairs._version, eps)
+        if getattr(self, "_dihedral_key", None) != key:
+            initial_normals = face_normals(initial_vertices[faces]).detach()
+            cos = (initial_normals[face_pairs[:, 0]] * initial_normals[face_pairs[:, 1]]).sum(dim=1)
+            self._dihedral_cache = (initial_vertices, faces, face_pairs, cos)
+            self._dihedral_key = key
         current_cos = (current_normals[face_pairs[:, 0]] * current_normals[face_pairs[:, 1]]).sum(dim=1)
-        initial_cos = (initial_normals[face_pairs[:, 0]] * initial_normals[face_pairs[:, 1]]).sum(dim=1)
+        initial_cos = self._dihedral_cache[-1]
         return ((current_cos - initial_cos) ** 2).mean()
     
     def update_positive_signed_volume(self):
@@ -777,6 +786,8 @@ class HierarchicalTetrahedraModel:
         if self.inn_network is not None and not self.freeze:
             # 对根顶点进行形变
             deform_out = self.inn_network(self.deformation_code, self._xyz)
+            if not self.level_parent_vertex_indices:
+                return deform_out
             deformed_xyz = deform_out
                 
             # 计算形变后的所有顶点坐标

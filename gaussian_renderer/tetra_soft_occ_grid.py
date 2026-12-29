@@ -1,4 +1,5 @@
 import math
+from functools import lru_cache
 from typing import Optional, Sequence
 
 import torch
@@ -52,26 +53,30 @@ def _candidate_bounds(cell_vertices, alpha, halfspace_bias, boundary_thresh, sof
     return lo - pad_lo, hi + pad_hi, width
 
 
-def _build_tetra_halfspaces(cell_vertices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    face_vertex_ids = torch.tensor(
-        [
-            [1, 2, 3],
-            [0, 3, 2],
-            [0, 1, 3],
-            [0, 2, 1],
-        ],
-        device=cell_vertices.device,
-        dtype=torch.long,
-    )
-    opp_vertex_ids = torch.tensor([0, 1, 2, 3], device=cell_vertices.device, dtype=torch.long)
+@lru_cache(maxsize=32)
+@torch.inference_mode(False)
+def _face_ids(device):
+    return torch.tensor([[1,2,3], [0,3,2], [0,1,3], [0,2,1]], device=device, dtype=torch.long)
 
+
+@lru_cache(maxsize=32)
+@torch.inference_mode(False)
+def _grid_constants(device, dtype, shape, tile):
+    # Immutable per-grid tensors. Avoid synchronous CPU-to-GPU copies in each step.
+    size = _volume_shape_to_size_xyz(shape, device=device)
+    block = torch.tensor(tile[::-1], device=device, dtype=torch.long)
+    return size, block, block.to(dtype)
+
+
+def _build_tetra_halfspaces(cell_vertices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    face_vertex_ids = _face_ids(cell_vertices.device)
     face_vertices = cell_vertices[:, face_vertex_ids]
     face_origins = face_vertices[:, :, 0, :]
     edge_ab = face_vertices[:, :, 1, :] - face_origins
     edge_ac = face_vertices[:, :, 2, :] - face_origins
     raw_normals = torch.cross(edge_ab, edge_ac, dim=-1)
 
-    opposite_vertices = cell_vertices[:, opp_vertex_ids, :]
+    opposite_vertices = cell_vertices
     direction_to_inside = opposite_vertices - face_origins
     orientation_sign = torch.where(
         (raw_normals * direction_to_inside).sum(dim=-1, keepdim=True) >= 0.0,
@@ -80,7 +85,7 @@ def _build_tetra_halfspaces(cell_vertices: torch.Tensor) -> tuple[torch.Tensor, 
     )
     inward_normals = raw_normals * orientation_sign
     inward_normals = inward_normals / torch.clamp_min(inward_normals.norm(dim=-1, keepdim=True), 1e-12)
-    face_scale = torch.sum((opposite_vertices - face_origins) * inward_normals, dim=-1, keepdim=True)
+    face_scale = torch.sum(direction_to_inside * inward_normals, dim=-1, keepdim=True)
     face_scale = torch.clamp_min(face_scale, 1e-12)
     return face_origins, inward_normals, face_scale
 
@@ -149,7 +154,7 @@ def _accumulate_block_tetra_contrib(
 
 def _parallel_block_values(
     face_origins, inward_normals, face_scale, opacities, sorted_block_ids,
-    sorted_tetra_ids, unique_block_ids, grid_shape, block_shape,
+    sorted_tetra_ids, grid_shape, block_shape,
     volume_shape, origin, spacing, alpha, bias, mode, multiply_opacity,
     global_gate_thresh, global_gate_steepness, pair_batch_size, max_pair_voxels,
 ):
@@ -172,7 +177,7 @@ def _parallel_block_values(
         torch.arange(bx, device=device, dtype=dtype), indexing="ij",
     )
     relative = torch.stack((dx, dy, dz), dim=-1).reshape(-1, 3) * spacing
-    block_size_xyz = spacing.new_tensor([bx, by, bz])
+    _, _, block_size_xyz = _grid_constants(device, dtype, volume_shape, block_shape)
     num_pairs = sorted_tetra_ids.numel()
     reduction = {"sum": "sum", "sum_clip": "sum", "max": "max", "bin": "max",
                  "prob_union": "prod"}[mode]
@@ -214,9 +219,10 @@ def _parallel_block_values(
     # Candidate pairs were sorted by block ID; all chunks preserve that order.
     # A second segmented reduction merges a block split across pair batches.
     if len(partial_values) == 1:
+        unique_block_ids = partial_ids[0]
         merged = partial_values[0]
     else:
-        _, lengths = torch.unique_consecutive(torch.cat(partial_ids), return_counts=True)
+        unique_block_ids, lengths = torch.unique_consecutive(torch.cat(partial_ids), return_counts=True)
         merged = torch.segment_reduce(torch.cat(partial_values), reduction, lengths=lengths,
                                       axis=0, unsafe=True)
     if mode == "sum_clip":
@@ -235,7 +241,7 @@ def _parallel_block_values(
     z, y, x = volume_shape
     volume = blocks.reshape(gz, gy, gx, bz, by, bx).permute(0, 3, 1, 4, 2, 5).reshape(
         gz * bz, gy * by, gx * bx)[:z, :y, :x]
-    return volume, len(partial_values), pair_batch_size, use_checkpoint
+    return volume, len(partial_values), pair_batch_size, use_checkpoint, unique_block_ids
 
 
 def render_occ_volume_from_tetrahedra(
@@ -280,12 +286,11 @@ def render_occ_volume_from_tetrahedra(
     dtype = vertices.dtype
     spacing_xyz = _parse_spacing_xyz(voxel_spacing_xyz, device=device, dtype=dtype)
     origin_xyz = _parse_grid_origin_xyz(grid_origin_xyz, device=device, dtype=dtype)
-    size_xyz = _volume_shape_to_size_xyz(volume_shape_zyx, device=device)
     block_size_z, block_size_y, block_size_x = _parse_block_size_zyx(block_size)
     # A dimension smaller than a tile already had exactly one block.
     block_size_z, block_size_y, block_size_x = [
         min(int(n), b) for n, b in zip(volume_shape_zyx, (block_size_z, block_size_y, block_size_x))]
-    block_size_xyz = torch.tensor([block_size_x, block_size_y, block_size_z], device=device, dtype=torch.long)
+    size_xyz, block_size_xyz, _ = _grid_constants(device, dtype, tuple(map(int, volume_shape_zyx)), (block_size_z, block_size_y, block_size_x))
     grid_shape_z, grid_shape_y, grid_shape_x = (
         (int(n) + b - 1) // b
         for n, b in zip(volume_shape_zyx, (block_size_z, block_size_y, block_size_x))
@@ -303,11 +308,8 @@ def render_occ_volume_from_tetrahedra(
 
     active_mask = torch.all(bbox_min_idx_xyz <= bbox_max_idx_xyz, dim=1)
     selected_indices = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
-    volume = torch.zeros(
-        (int(volume_shape_zyx[0]), int(volume_shape_zyx[1]), int(volume_shape_zyx[2])),
-        device=device,
-        dtype=dtype,
-    )
+    if occupancy_backend == "serial" or selected_indices.numel() == 0:
+        volume = vertices.new_zeros(tuple(map(int, volume_shape_zyx)))
 
     if selected_indices.numel() == 0:
         visibility = torch.zeros((cells.shape[0],), dtype=torch.bool, device=device)
@@ -348,10 +350,7 @@ def render_occ_volume_from_tetrahedra(
         torch.arange(selected_indices.shape[0], device=device, dtype=torch.long),
         block_count_per_tetra, output_size=total_pairs,
     )
-    local_linear = torch.arange(total_pairs, device=device, dtype=torch.long) - torch.repeat_interleave(
-        pair_offsets,
-        block_count_per_tetra, output_size=total_pairs,
-    )
+    local_linear = torch.arange(total_pairs, device=device, dtype=torch.long) - pair_offsets[pair_tetra_ids]
 
     pair_dims_xyz = block_span_xyz[pair_tetra_ids]
     yz_stride = pair_dims_xyz[:, 1] * pair_dims_xyz[:, 2]
@@ -366,18 +365,17 @@ def render_occ_volume_from_tetrahedra(
     order = torch.argsort(block_linear)
     sorted_block_ids = block_linear[order]
     sorted_tetra_ids = pair_tetra_ids[order]
-    unique_block_ids, block_counts = torch.unique_consecutive(sorted_block_ids, return_counts=True)
-    block_starts = torch.cumsum(block_counts, dim=0) - block_counts
-
     if occupancy_backend == "batched":
-        volume, num_pair_batches, effective_pair_batch, used_checkpoint = _parallel_block_values(
+        volume, num_pair_batches, effective_pair_batch, used_checkpoint, unique_block_ids = _parallel_block_values(
             active_face_origins, active_inward_normals, active_face_scale, active_opacities,
-            sorted_block_ids, sorted_tetra_ids, unique_block_ids,
+            sorted_block_ids, sorted_tetra_ids,
             (grid_shape_z, grid_shape_y, grid_shape_x), (block_size_z, block_size_y, block_size_x),
             tuple(map(int, volume_shape_zyx)), origin_xyz, spacing_xyz, alpha, halfspace_bias, mode,
             multiply_opacity, global_gate_thresh, global_gate_steepness, pair_batch_size, max_pair_voxels,
         )
     else:
+        unique_block_ids, block_counts = torch.unique_consecutive(sorted_block_ids, return_counts=True)
+        block_starts = torch.cumsum(block_counts, dim=0) - block_counts
         # Historical reference for numerical checks and controlled profiling.
         num_pair_batches, effective_pair_batch, used_checkpoint = int(unique_block_ids.numel()), None, False
         blocks = torch.stack((unique_block_ids, block_starts, block_counts), dim=1).cpu().tolist()
@@ -439,6 +437,7 @@ def render_occ_volume_from_tetrahedra(
             "effective_pair_batch_size": effective_pair_batch,
             "checkpoint_pair_batches": used_checkpoint,
             "num_block_assignments": int(total_pairs),
+            "pair_voxels": int(total_pairs * block_size_x * block_size_y * block_size_z) if occupancy_backend == "batched" else None,
             "alpha": float(alpha),
             "soft_boundary_width": float(effective_soft_width),
         },
