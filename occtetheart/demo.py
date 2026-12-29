@@ -74,6 +74,13 @@ def main():
                         "--rebase-every", "50", "--render-mode", "prob_union",
                         "--adaptive-support", "--loss-roi-z-mode", "union",
                         "--save-final-volume", "--model-path", str(root/"fit")], check=True)
+        runs = list((root/"fit").glob("*/training_summary.json"))
+        if (root/"fit"/"training_summary.json").exists():
+            runs.append(root/"fit"/"training_summary.json")
+        if len(runs) != 1:
+            raise RuntimeError(f"Expected one fit result in {root/'fit'}, found {len(runs)}")
+        subprocess.run([sys.executable, "-m", "occtetheart", "visualize", "--run-dir",
+                        str(runs[0].parent)], check=True)
 
 
 if __name__ == "__main__":

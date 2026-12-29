@@ -118,3 +118,15 @@ python -m tests.probe_occupancy # 候选截断、内点占据和梯度捕获范�
 ```
 
 部署前检查：同一参考 NIfTI、同一尺度、正确标签和坐标；初始网格不可离目标太远。独立绕数 Dice 假定有效封闭边界，不是单元重叠检测；负体积数也不等同于全局无自交。真实病例应另行做基线复现，当前重构没有验证论文指标。
+
+### 可视化导出（无需桌面或 GPU）
+
+已有拟合结果（使用 --save-final-volume）：在仓库根目录执行：
+
+```bash
+python -m occtetheart visualize --run-dir "$RUN"
+```
+
+默认生成 `$RUN/visualization/`：**`scene.html` 是主要入口**，下载到本地用 Chrome/Edge 打开即可（离线 WebGL2、旋转/缩放/平移、单独切换初始/最终网格和预测/目标占据）。`initial.obj` / `final.obj` 为四面体外边界（OBJ 不含体单元，原 MSH 不变）；`pred_occupied.ply` / `gt_occupied.ply` 为全部占据体素中心；`pred_mask.nii.gz` / `gt_mask.nii.gz` 和可用的 `pred_occ.nii.gz` 为同网格硬/软占据；`comparison.png` 为初始/最终网格、占据点与三向切片。OBJ 和 PLY 坐标均为 NIfTI RAS+ mm。PNG 点/面数量过大时仅预览采样，不减少导出数据。新 demo --fit 自动导出。
+
+旧实验未保存体积时先用 render 按该实验的最终评价参数重新渲染（注意 render 的 alpha、bias、mode、binary-thresh 与训练最终评价配置一致），再用 visualize --mesh / --gt-nifti / --pred-mask / --pred-occ / --output-dir 指定文件；默认网格为 local，显式 --mesh-space 可切换。
