@@ -2,6 +2,10 @@ import math
 from typing import Optional, Sequence
 
 import torch
+from torch.nn.functional import linear
+from torch.utils.checkpoint import checkpoint
+
+_CHECKPOINT_PAIR_VOXELS = 32 * 1024 * 1024
 
 from gaussian_renderer.volume_grid import (
     _parse_block_size_zyx,
@@ -143,6 +147,97 @@ def _accumulate_block_tetra_contrib(
     return accum
 
 
+def _parallel_block_values(
+    face_origins, inward_normals, face_scale, opacities, sorted_block_ids,
+    sorted_tetra_ids, unique_block_ids, grid_shape, block_shape,
+    volume_shape, origin, spacing, alpha, bias, mode, multiply_opacity,
+    global_gate_thresh, global_gate_steepness, pair_batch_size, max_pair_voxels,
+):
+    """Packed (block, tetrahedron) assignments. Each GPU batch spans many blocks.
+
+    Segment-reduce preserves the existing aggregation, without padding the
+    candidate tetrahedron axis. A block may cross pair batches; combine its
+    partial reductions before clipping/gating. Pad only edge-block voxels.
+    """
+    gz, gy, gx = grid_shape
+    bz, by, bx = block_shape
+    device, dtype = face_origins.device, face_origins.dtype
+    tile_points = bz * by * bx
+    if tile_points > max_pair_voxels:
+        raise ValueError("A single block exceeds max_pair_voxels; reduce block size or increase the budget.")
+    pair_batch_size = min(pair_batch_size, max_pair_voxels // tile_points)
+    dz, dy, dx = torch.meshgrid(
+        torch.arange(bz, device=device, dtype=dtype),
+        torch.arange(by, device=device, dtype=dtype),
+        torch.arange(bx, device=device, dtype=dtype), indexing="ij",
+    )
+    relative = torch.stack((dx, dy, dz), dim=-1).reshape(-1, 3) * spacing
+    block_size_xyz = spacing.new_tensor([bx, by, bz])
+    num_pairs = sorted_tetra_ids.numel()
+    reduction = {"sum": "sum", "sum_clip": "sum", "max": "max", "bin": "max",
+                 "prob_union": "prod"}[mode]
+
+    def reduce_pairs(orig, normals, scales, pair_origins, counts, opacity):
+        # (x-o)·n = (x-block_origin)·n + (block_origin-o)·n.
+        # GEMM avoids allocating [pairs, voxels, 4, 3], and evaluates all
+        # candidate pairs in this batch together.
+        intercept = ((pair_origins[:, None, :] - orig) * normals).sum(-1)
+        signed = linear(relative, normals.reshape(-1, 3)).reshape(
+            tile_points, -1, 4).permute(1, 0, 2)
+        h = (signed + intercept[:, None, :]) / scales[:, None, :, 0]
+        value = torch.sigmoid(float(alpha) * (h + float(bias))).prod(dim=-1)
+        if multiply_opacity and opacity is not None:
+            value = value * opacity[:, 0, None]
+        if mode == "prob_union":
+            value = (1 - value).clamp(0, 1)
+        return torch.segment_reduce(value, reduction, lengths=counts, axis=0, unsafe=True)
+
+    # Save only small geometry/segment metadata for large renders; recompute
+    # pair occupancy during backward instead of saving all pair-voxel tensors.
+    use_checkpoint = torch.is_grad_enabled() and num_pairs * tile_points > _CHECKPOINT_PAIR_VOXELS
+    partial_ids, partial_values = [], []
+    for start in range(0, num_pairs, pair_batch_size):
+        ids = sorted_tetra_ids[start:start + pair_batch_size]
+        bids = sorted_block_ids[start:start + pair_batch_size]
+        xyz = torch.stack((bids % gx, (bids // gx) % gy, bids // (gx * gy)), dim=-1)
+        pair_origins = origin + xyz.to(dtype) * block_size_xyz * spacing
+        block_ids, counts = torch.unique_consecutive(bids, return_counts=True)
+        arguments = (face_origins[ids], inward_normals[ids], face_scale[ids], pair_origins,
+                     counts, None if opacities is None else opacities[ids])
+        if use_checkpoint:
+            values = checkpoint(reduce_pairs, *arguments, use_reentrant=False, preserve_rng_state=False)
+        else:
+            values = reduce_pairs(*arguments)
+        partial_ids.append(block_ids)
+        partial_values.append(values)
+
+    # Candidate pairs were sorted by block ID; all chunks preserve that order.
+    # A second segmented reduction merges a block split across pair batches.
+    if len(partial_values) == 1:
+        merged = partial_values[0]
+    else:
+        _, lengths = torch.unique_consecutive(torch.cat(partial_ids), return_counts=True)
+        merged = torch.segment_reduce(torch.cat(partial_values), reduction, lengths=lengths,
+                                      axis=0, unsafe=True)
+    if mode == "sum_clip":
+        merged = merged.clamp(0, 1)
+    elif mode == "prob_union":
+        merged = 1 - merged
+    elif mode == "bin":
+        merged = (merged >= .5).to(dtype)
+    elif mode == "max":
+        merged = merged.clamp_min(0)
+    if global_gate_thresh is not None:
+        merged = torch.sigmoid(float(global_gate_steepness) * (merged - float(global_gate_thresh)))
+
+    blocks = merged.new_zeros((gz * gy * gx, tile_points)).index_copy(0, unique_block_ids, merged)
+    # The block layout has no overlapping addresses or atomic writes.
+    z, y, x = volume_shape
+    volume = blocks.reshape(gz, gy, gx, bz, by, bx).permute(0, 3, 1, 4, 2, 5).reshape(
+        gz * bz, gy * by, gx * bx)[:z, :y, :x]
+    return volume, len(partial_values), pair_batch_size, use_checkpoint
+
+
 def render_occ_volume_from_tetrahedra(
     vertices: torch.Tensor,
     cells: torch.Tensor,
@@ -161,6 +256,9 @@ def render_occ_volume_from_tetrahedra(
     global_gate_thresh: Optional[float] = None,
     global_gate_steepness: float = 50.0,
     adaptive_support: bool = False,
+    block_pair_batch_size: Optional[int] = None,
+    max_pair_voxels: int = 4194304,
+    occupancy_backend: str = "batched",
 ) -> dict:
     if vertices.ndim != 2 or vertices.shape[-1] != 3:
         raise ValueError("vertices must have shape [N, 3].")
@@ -168,6 +266,13 @@ def render_occ_volume_from_tetrahedra(
         raise ValueError("cells must have shape [T, 4].")
     if tetra_chunk_size <= 0:
         raise ValueError("tetra_chunk_size must be positive.")
+    if occupancy_backend not in {"batched", "serial"}:
+        raise ValueError("occupancy_backend must be batched or serial.")
+    if mode not in {"sum","sum_clip","max","bin","prob_union"}:
+        raise ValueError(f"Unsupported tetra occupancy mode: {mode}")
+    pair_batch_size = tetra_chunk_size * 4 if block_pair_batch_size is None else int(block_pair_batch_size)
+    if pair_batch_size <= 0 or max_pair_voxels <= 0:
+        raise ValueError("Pair batch size and pair-voxel budget must be positive.")
     if float(alpha) <= 0.0:
         raise ValueError("alpha must be positive.")
 
@@ -177,6 +282,9 @@ def render_occ_volume_from_tetrahedra(
     origin_xyz = _parse_grid_origin_xyz(grid_origin_xyz, device=device, dtype=dtype)
     size_xyz = _volume_shape_to_size_xyz(volume_shape_zyx, device=device)
     block_size_z, block_size_y, block_size_x = _parse_block_size_zyx(block_size)
+    # A dimension smaller than a tile already had exactly one block.
+    block_size_z, block_size_y, block_size_x = [
+        min(int(n), b) for n, b in zip(volume_shape_zyx, (block_size_z, block_size_y, block_size_x))]
     block_size_xyz = torch.tensor([block_size_x, block_size_y, block_size_z], device=device, dtype=torch.long)
     grid_shape_z, grid_shape_y, grid_shape_x = (
         (int(n) + b - 1) // b
@@ -213,6 +321,10 @@ def render_occ_volume_from_tetrahedra(
                 "num_active_tetrahedra": 0,
                 "num_nonempty_blocks": 0,
                 "num_block_assignments": 0,
+                "occupancy_backend": occupancy_backend,
+                "num_pair_batches": 0,
+                "effective_pair_batch_size": 0,
+                "checkpoint_pair_batches": False,
                 "alpha": float(alpha),
                 "soft_boundary_width": float(effective_soft_width),
             },
@@ -257,45 +369,56 @@ def render_occ_volume_from_tetrahedra(
     unique_block_ids, block_counts = torch.unique_consecutive(sorted_block_ids, return_counts=True)
     block_starts = torch.cumsum(block_counts, dim=0) - block_counts
 
-    blocks = torch.stack((unique_block_ids, block_starts, block_counts), dim=1).cpu().tolist()
-    coords = [
-        origin_xyz[i] + torch.arange(int(n), device=device, dtype=dtype) * spacing_xyz[i]
-        for i, n in enumerate(reversed(volume_shape_zyx))
-    ]
-    for block_id, block_start, block_count in blocks:
-        bx = int(block_id % grid_shape_x)
-        by = int((block_id // grid_shape_x) % grid_shape_y)
-        bz = int(block_id // (grid_shape_x * grid_shape_y))
-        if bz < 0 or bz >= grid_shape_z:
-            continue
-
-        x0 = bx * block_size_x
-        x1 = min(x0 + block_size_x, int(volume_shape_zyx[2]))
-        y0 = by * block_size_y
-        y1 = min(y0 + block_size_y, int(volume_shape_zyx[1]))
-        z0 = bz * block_size_z
-        z1 = min(z0 + block_size_z, int(volume_shape_zyx[0]))
-
-        x_coords, y_coords, z_coords = coords[0][x0:x1], coords[1][y0:y1], coords[2][z0:z1]
-        grid_z, grid_y, grid_x = torch.meshgrid(z_coords, y_coords, x_coords, indexing="ij")
-        points_xyz = torch.stack([grid_x, grid_y, grid_z], dim=-1).reshape(-1, 3)
-
-        tetra_ids = sorted_tetra_ids[block_start : block_start + block_count]
-        block_values = _accumulate_block_tetra_contrib(
-            points_xyz=points_xyz,
-            face_origins=active_face_origins[tetra_ids],
-            inward_normals=active_inward_normals[tetra_ids],
-            face_scale=active_face_scale[tetra_ids],
-            alpha=alpha,
-            halfspace_bias=halfspace_bias,
-            opacities=None if active_opacities is None else active_opacities[tetra_ids],
-            multiply_opacity=multiply_opacity,
-            mode=mode,
-            tetra_chunk_size=tetra_chunk_size,
-            global_gate_thresh=global_gate_thresh,
-            global_gate_steepness=global_gate_steepness,
+    if occupancy_backend == "batched":
+        volume, num_pair_batches, effective_pair_batch, used_checkpoint = _parallel_block_values(
+            active_face_origins, active_inward_normals, active_face_scale, active_opacities,
+            sorted_block_ids, sorted_tetra_ids, unique_block_ids,
+            (grid_shape_z, grid_shape_y, grid_shape_x), (block_size_z, block_size_y, block_size_x),
+            tuple(map(int, volume_shape_zyx)), origin_xyz, spacing_xyz, alpha, halfspace_bias, mode,
+            multiply_opacity, global_gate_thresh, global_gate_steepness, pair_batch_size, max_pair_voxels,
         )
-        volume[z0:z1, y0:y1, x0:x1] = block_values.view(z1 - z0, y1 - y0, x1 - x0)
+    else:
+        # Historical reference for numerical checks and controlled profiling.
+        num_pair_batches, effective_pair_batch, used_checkpoint = int(unique_block_ids.numel()), None, False
+        blocks = torch.stack((unique_block_ids, block_starts, block_counts), dim=1).cpu().tolist()
+        coords = [
+            origin_xyz[i] + torch.arange(int(n), device=device, dtype=dtype) * spacing_xyz[i]
+            for i, n in enumerate(reversed(volume_shape_zyx))
+        ]
+        for block_id, block_start, block_count in blocks:
+            bx = int(block_id % grid_shape_x)
+            by = int((block_id // grid_shape_x) % grid_shape_y)
+            bz = int(block_id // (grid_shape_x * grid_shape_y))
+            if bz < 0 or bz >= grid_shape_z:
+                continue
+
+            x0 = bx * block_size_x
+            x1 = min(x0 + block_size_x, int(volume_shape_zyx[2]))
+            y0 = by * block_size_y
+            y1 = min(y0 + block_size_y, int(volume_shape_zyx[1]))
+            z0 = bz * block_size_z
+            z1 = min(z0 + block_size_z, int(volume_shape_zyx[0]))
+
+            x_coords, y_coords, z_coords = coords[0][x0:x1], coords[1][y0:y1], coords[2][z0:z1]
+            grid_z, grid_y, grid_x = torch.meshgrid(z_coords, y_coords, x_coords, indexing="ij")
+            points_xyz = torch.stack([grid_x, grid_y, grid_z], dim=-1).reshape(-1, 3)
+
+            tetra_ids = sorted_tetra_ids[block_start : block_start + block_count]
+            block_values = _accumulate_block_tetra_contrib(
+                points_xyz=points_xyz,
+                face_origins=active_face_origins[tetra_ids],
+                inward_normals=active_inward_normals[tetra_ids],
+                face_scale=active_face_scale[tetra_ids],
+                alpha=alpha,
+                halfspace_bias=halfspace_bias,
+                opacities=None if active_opacities is None else active_opacities[tetra_ids],
+                multiply_opacity=multiply_opacity,
+                mode=mode,
+                tetra_chunk_size=tetra_chunk_size,
+                global_gate_thresh=global_gate_thresh,
+                global_gate_steepness=global_gate_steepness,
+            )
+            volume[z0:z1, y0:y1, x0:x1] = block_values.view(z1 - z0, y1 - y0, x1 - x0)
 
     visibility = torch.zeros((cells.shape[0],), dtype=torch.bool, device=device)
     visibility[selected_indices] = True
@@ -310,7 +433,11 @@ def render_occ_volume_from_tetrahedra(
         "stats": {
             "num_tetrahedra": int(cells.shape[0]),
             "num_active_tetrahedra": int(selected_indices.numel()),
-            "num_nonempty_blocks": int(len(blocks)),
+            "num_nonempty_blocks": int(unique_block_ids.numel()),
+            "occupancy_backend": occupancy_backend,
+            "num_pair_batches": num_pair_batches,
+            "effective_pair_batch_size": effective_pair_batch,
+            "checkpoint_pair_batches": used_checkpoint,
             "num_block_assignments": int(total_pairs),
             "alpha": float(alpha),
             "soft_boundary_width": float(effective_soft_width),
@@ -335,6 +462,9 @@ def render_htet_soft_occ_volume_torch(
     global_gate_thresh: Optional[float] = None,
     global_gate_steepness: float = 50.0,
     adaptive_support: bool = False,
+    block_pair_batch_size: Optional[int] = None,
+    max_pair_voxels: int = 4194304,
+    occupancy_backend: str = "batched",
 ) -> dict:
     vertices = tets.get_vertices(lod)
     cells = tets.get_cells(lod)
@@ -357,4 +487,7 @@ def render_htet_soft_occ_volume_torch(
         global_gate_thresh=global_gate_thresh,
         global_gate_steepness=global_gate_steepness,
         adaptive_support=adaptive_support,
+        block_pair_batch_size=block_pair_batch_size,
+        max_pair_voxels=max_pair_voxels,
+        occupancy_backend=occupancy_backend,
     )

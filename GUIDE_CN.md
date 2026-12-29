@@ -84,7 +84,7 @@ python -m occtetheart dice --mesh "$RUN/tetra_final_world.msh" --mesh-space worl
 
 | 参数/输出 | 作用 |
 |---|---|
-| deformation-mode nvp（新 fit 默认） | 固定参考顶点、形变编码及其他非 NVP 参数，仅优化 NVP 网络；全局变换默认关闭，显式 --optimize-global-transform 可独立开启；记录 NVP 梯度 |
+| deformation-mode nvp（新 fit 默认） | 固定参考顶点、形变编码及其他非 NVP 参数，优化 NVP 网络与独立全局变换；显式 --no-optimize-global-transform 可仅优化 NVP；记录 NVP 梯度 |
 | vertex / hybrid | 关闭 NVP、直接优化点 / 同时优化点和 NVP；旧脚本的默认保持 vertex |
 | alpha / alpha-final, halfspace-bias / halfspace-bias-final | 占据过渡和偏置调度，可通过 sharpness-start-fraction 指定初始保持比例 |
 | render-mode、block-size Z Y X、tetra-chunk-size | 聚合、分块、显存控制；adaptive-support 以单元阈值扩充候选范围，非精确截断 |
@@ -153,7 +153,7 @@ python -m occtetheart demo --case tube --output-root "$ROOT/outputs/tube_schedul
 
 `--mode vertex` 为旧代码实际优化模式的对照；其余条件保持一致。通用 fit 使用 `--lambda_quality` / `--lambda_quality_final`、`--quality-schedule linear`、`--quality-ramp-start 0.25`、`--sharpness-start-fraction 0` 显式开启调度。未指定新参数的历史调用继续使用原阶跃质量权重与前半固定的占据调度。权重及损失均记入 loss_history.jsonl。
 
-管状 demo 现默认 `--no-global-transform --loss-roi-z-mode full --snapshot-every 1`：全 NIfTI 体素域参与 Dice/L1 监督，Rebase 时不裁剪；仍启用空间分块。NIfTI 视野外没有采样点，因此不声称能对视野外网格提供直接占据惩罚；真实稀疏标注不要默认把未标注区域当背景。每次迭代保存真实网格，视频显示固定全轨迹视角、几何 Dice、FP/FN、预测/GT 体素数比、四面体绝对体积和相对初始比以及负体积单元数，方便发现膨胀、坍缩和突然拟合。默认 12 FPS，`--video-fps 6` 可减慢播放。全体积的 L1 平均分母随域增大而改变；独立 FP/FN 权重未改动。
+管状 demo 现默认 `--global-transform --loss-roi-z-mode full --snapshot-every 1`：全 NIfTI 体素域参与 Dice/L1 监督，Rebase 时不裁剪；仍启用空间分块。NIfTI 视野外没有采样点，因此不声称能对视野外网格提供直接占据惩罚；真实稀疏标注不要默认把未标注区域当背景。每次迭代保存真实网格，视频显示固定全轨迹视角、几何 Dice、FP/FN、预测/GT 体素数比、四面体绝对体积和相对初始比以及负体积单元数，方便发现膨胀、坍缩和突然拟合。默认 12 FPS，`--video-fps 6` 可减慢播放。全体积的 L1 平均分母随域增大而改变；独立 FP/FN 权重未改动。
 
 ### 三阶段拟合与 Rebase 连续性
 
@@ -164,7 +164,7 @@ python -m occtetheart demo --case tube --output-root "$ROOT/outputs/tube_schedul
 | 2 | 32 | 0.025 | 0.2 |
 | 3 | 100 | 0.005 | 1.0 |
 
-Rebase 把 NVP 与全局变换后的实际顶点写回基础顶点，再把全局平移、旋转、尺度置为恒等并重建 NVP；不是撤销累计几何变换。全局优化器动量清零、全局学习率乘 0.5。新增日志 [rebase-continuity] 与 rebase_history.max_abs_vertex_error 检查前后顶点连续性。全体积监督和逐迭代记录不变。旧调度仍可显式选择 linear/step。
+Rebase 把 NVP 与全局变换后的实际顶点写回基础顶点，再把全局平移、旋转、尺度置为恒等，旋转/缩放中心改为新网格均值，并重建 NVP；不是撤销累计几何变换。全局优化器动量清零、全局学习率乘 0.5。新增日志 [rebase-continuity] 与 rebase_history.max_abs_vertex_error 检查前后顶点连续性。全体积监督和逐迭代记录不变。旧调度仍可显式选择 linear/step。
 
 ### DOPH / GHDHeart 官方核心对照
 
@@ -186,4 +186,6 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/run_surface_comparison.sh
 
 默认创建同一个 tube 案例，并依次运行 OccTetHeart / DOPH / GHDHeart，各自保存轨迹视频、结果、硬 Dice、FP/FN。comparison.json 汇总，若 ffmpeg 可用再生成横向 comparison.mp4。可通过 ITERATIONS、SNAPSHOT_EVERY、OCC_PY、SURFACE_PY 配置。指定 CASE_DIR 可重用已有案例和已完成的 OccTetHeart 实验（核对其参数）；默认新建案例保证新三阶段配置。独立几何评估中表面使用实心角绕数，体网格使用单元并集；同一正常封闭模板下初始结果完全相同（0.7841548）。对于翻转/自交后的网格两种几何语义可能不同。时间含义：表面 optimizer_wall_time_sec 不含轨迹评估，OccTetHeart training_loop_wall_time_sec 包含网格保存与 rebase，不能直接当成严格同口径速度排名。官方运行依赖 CUDA 及 PyTorch3D，当前 CPU 环境仅测试阶段调度、Rebase 变换连续性、表面精确评估与视频输入输出，未跑完整官方训练。
 
-速度排查：`OCC_PROFILE_STEPS=5 CUDA_VISIBLE_DEVICES=0 bash scripts/run_surface_comparison.sh` 记录首五轮 deform / occupancy / regularizers / backward_adam / mesh_snapshot / logging_rebase 耗时（同步 GPU 会有额外开销），以及表面对照优化与精确几何评估/快照的分离时间。训练内所有几何 loss 复用同一 NVP 前向图，录像依然保留独立的真实更新后网格。默认 NVP 仅网络参数进入 Adam（XYZ 只在 rebase 时写回，不受梯度优化）；如果需要全局变换单独消融，显式开启。
+速度排查：`OCC_PROFILE_STEPS=5 CUDA_VISIBLE_DEVICES=0 bash scripts/run_surface_comparison.sh` 记录首五轮 deform / occupancy / regularizers / backward_adam / mesh_snapshot / logging_rebase 耗时（同步 GPU 会有额外开销），以及表面对照优化与精确几何评估/快照的分离时间。训练内所有几何 loss 复用同一 NVP 前向图，录像依然保留独立的真实更新后网格。XYZ 与形变编码不进入 Adam（XYZ 只在 rebase 时写回，不受梯度优化）；全局变换默认启用，可通过 --no-optimize-global-transform 关闭。
+
+分块并行：默认 `batched` 将排序后的 (block, tet) 候选对打包，批内 GPU 向量化计算半空间，再用分段归约聚合，跨批拆分的 block 再归约，不按块逐个调用 Python renderer。默认 2048 候选对/批，且 ≤4194304 对-体素/批（OCC_BLOCK_PAIR_BATCH_SIZE、OCC_MAX_PAIR_VOXELS 环境变量可调）；超过 32Mi 个对-体素的训练渲染启用梯度检查点，避免保留全部中间占据张量。不是严格总显存上限；旧实现可用 OCC_OCCUPANCY_BACKEND=serial 公平核验。profile 输出 pair_batches、blocks、pairs。Rebase 后最大顶点差超过尺度相关容差则报错，不会带着不连续形变继续训练。

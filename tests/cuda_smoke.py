@@ -31,6 +31,16 @@ def main():
         if norm.item() == 0:
             raise RuntimeError("No occupancy gradient reached the NVP.")
         opt.step()
+    # Check the new packed multi-block CUDA reduction and its gradients
+    # against the old reference, including a block split across pair batches.
+    v=vertices.detach().clone().requires_grad_(True)
+    opts=dict(volume_shape_zyx=(9,11,13),voxel_spacing_xyz=(.1,)*3,
+              mode="prob_union",block_size=4,adaptive_support=True)
+    a=render_occ_volume_from_tetrahedra(v,cells,**opts,block_pair_batch_size=7)
+    r=render_occ_volume_from_tetrahedra(v,cells,**opts,occupancy_backend="serial")
+    torch.testing.assert_close(a["render"],r["render"],rtol=1e-4,atol=1e-5)
+    torch.testing.assert_close(torch.autograd.grad(a["render"].sum(),v)[0],
+                               torch.autograd.grad(r["render"].sum(),v)[0],rtol=1e-3,atol=1e-4)
     torch.cuda.synchronize()
     print("CUDA encoding, NVP, occupancy and Adam smoke test passed.")
 
@@ -54,7 +64,7 @@ def check_fit():
             item["norm"] > 0 for item in result["nvp_gradient_checks"]
         ):
             raise RuntimeError("Main fit did not backpropagate a nonzero NVP gradient")
-        if result["optimizer_groups"] != ["inn_network"] or result["reference_trainable"] or result["deformation_code_trainable"]:
+        if set(result["optimizer_groups"]) != {"inn_network","global_translation","global_quaternion","global_raw_scale"} or result["reference_trainable"] or result["deformation_code_trainable"]:
             raise RuntimeError("NVP-only optimizer invariant failed")
         if result["rebase_count"] != 1 or not np.isfinite(result["hard_dice_score"]):
             raise RuntimeError("Failed rebase or invalid final Dice")

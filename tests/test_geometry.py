@@ -48,6 +48,39 @@ class Geometry(unittest.TestCase):
         tiled = render(*args, block_size=(4, 3, 5), tetra_chunk_size=1, mode="max", adaptive_support=True)["render"]
         torch.testing.assert_close(full, tiled, rtol=0, atol=1e-4)
 
+    def test_parallel_block_values_and_gradients(self):
+        # Uneven candidate lists, non-divisible block edges, and a pair batch
+        # boundary *inside* a block. Compare to the historical implementation.
+        v=torch.tensor([[.01,.0,.03],[.84,.02,.02],[.05,.73,-.02],[.03,.1,.99],
+                        [-.53,.09,.03],[.4,.8,.45]],dtype=torch.double,requires_grad=True)
+        c=torch.tensor([[0,1,2,3],[0,2,4,3],[1,2,3,5]])
+        opacity=torch.tensor([[.91],[.83],[.72]],dtype=torch.double,requires_grad=True)
+        shape=(7,9,11)
+        weights=torch.linspace(.1,1.3,7*9*11,dtype=torch.double).reshape(1,*shape)
+        common=dict(volume_shape_zyx=shape,voxel_spacing_xyz=(.12,.13,.15),grid_origin_xyz=(-.59,-.23,-.16),
+                    block_size=(3,4,5),alpha=23.,halfspace_bias=.03,
+                    adaptive_support=True,opacities=opacity,multiply_opacity=True,global_gate_thresh=.35)
+        for mode in ("sum","sum_clip","max","prob_union"):
+            with self.subTest(mode=mode):
+                r=render(v,c,**common,mode=mode,tetra_chunk_size=2,occupancy_backend="serial")
+                a=render(v,c,**common,mode=mode,block_pair_batch_size=11)
+                b=render(v,c,**common,mode=mode,block_pair_batch_size=2)
+                for actual in (a,b):
+                    torch.testing.assert_close(actual["render"],r["render"],rtol=1e-10,atol=1e-11)
+                    expected=torch.autograd.grad((r["render"]*weights).sum(),(v,opacity),retain_graph=True)
+                    got=torch.autograd.grad((actual["render"]*weights).sum(),(v,opacity))
+                    for e,g in zip(expected,got):
+                        torch.testing.assert_close(g,e,rtol=1e-8,atol=1e-9)
+                self.assertLess(a["stats"]["num_pair_batches"],a["stats"]["num_nonempty_blocks"])
+        with patch("gaussian_renderer.tetra_soft_occ_grid._CHECKPOINT_PAIR_VOXELS",0):
+            a=render(v,c,**common,mode="prob_union",block_pair_batch_size=11)
+            self.assertTrue(a["stats"]["checkpoint_pair_batches"])
+            r=render(v,c,**common,mode="prob_union",occupancy_backend="serial")
+            torch.testing.assert_close(a["render"],r["render"])
+            for e,g in zip(torch.autograd.grad((r["render"]*weights).sum(),(v,opacity)),
+                           torch.autograd.grad((a["render"]*weights).sum(),(v,opacity))):
+                torch.testing.assert_close(g,e,rtol=1e-8,atol=1e-9)
+
     def test_inverse_nonidentity(self):
         torch.manual_seed(5)
         m = NVPSimplified(3, 4, 8, 6, device="cpu").double()

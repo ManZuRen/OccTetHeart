@@ -62,3 +62,67 @@ class Synthetic(unittest.TestCase):
             tr.bake_center()
             tr.reset_identity()
             torch.testing.assert_close(tr(baked),baked,atol=1e-7,rtol=1e-6)
+
+
+    def test_actual_rebase_bakes_nvp_and_global(self):
+        from argparse import Namespace
+        from pathlib import Path
+        import torch
+        import meshio
+        from tests.artifacts import artifact_dir
+        from scene.hierarchical_tetrahedra_model import HierarchicalTetrahedraModel
+        from scene.nvp_model import NVPSimplified
+        from utils.graphics_utils import BasicTetrahedra
+        from train_tet_soft_volume_rebase_nvp_global_clean import (
+            GlobalAnisotropicTransform, _configure_deformation, _bake_current_deformation_and_reset_nvp)
+        torch.manual_seed(6)
+        t=HierarchicalTetrahedraModel.__new__(HierarchicalTetrahedraModel)
+        t._xyz=torch.nn.Parameter(torch.tensor([[0.,0.,0.],[.06,0,0],[0,.06,0],[0,0,.06]])-.03)
+        t.level_cells=[torch.tensor([[0,1,2,3]])]
+        t.get_cells=lambda lod:t.level_cells[lod]
+        t.current_lod_depth=0
+        t.level_parent_vertex_indices=[]
+        t.get_barycoords=lambda _:[]
+        t.spatial_lr_scale=1.
+        t.inn_network=NVPSimplified(3,4,8,6,proj_type="simple",device="cpu")
+        t.deformation_code=torch.nn.Parameter(torch.zeros(4))
+        tr=GlobalAnisotropicTransform(np.zeros(3),.5,2.,device="cpu")
+        t.optimizer=torch.optim.Adam([
+            dict(params=[t._xyz],name="_xyz"),
+            dict(params=[t.deformation_code],name="deformation_code"),
+            dict(params=list(t.inn_network.parameters()),name="inn_network"),
+            dict(params=[tr.translation],name="global_translation"),
+            dict(params=[tr.quaternion],name="global_quaternion"),
+            dict(params=[tr.raw_scale],name="global_raw_scale"),
+        ],lr=.001)
+        _configure_deformation(t,"nvp")
+        initial=t._xyz.detach().clone()
+        (tr(t.get_vertices(0))*torch.tensor([1.,2.,3.])).square().sum().backward()
+        t.optimizer.step()
+        with torch.no_grad():
+            torch.testing.assert_close(t._xyz,initial)
+            baked=tr(t.get_vertices(0)).clone()
+            self.assertFalse(torch.allclose(baked,initial))
+        template=BasicTetrahedra(initial.numpy(),t.level_cells[0].numpy(),np.zeros((4,3)))
+        args=Namespace(model_type="NVP",embedding_dim=4,n_blocks=3,hidden_size=8,proj_dims=6,
+                       proj_type="simple",pe_freq=4,normalization=False,deformation_mode="nvp")
+        gt=np.zeros((13,13,13),dtype=np.float32);gt[3:7,3:7,3:7]=1
+        with artifact_dir("actual_rebase") as tmp:
+            event=_bake_current_deformation_and_reset_nvp(t,template,args,tr,gt,np.array([13]*3),
+                   np.array([.01]*3),Path(tmp),100,"full")
+            torch.testing.assert_close(t._xyz,baked)
+            torch.testing.assert_close(tr(t.get_vertices(0)),baked,atol=1e-7,rtol=1e-6)
+            torch.testing.assert_close(tr.center,baked.mean(0))
+            torch.testing.assert_close(tr.translation,torch.zeros(3))
+            torch.testing.assert_close(tr.rotation_matrix(),torch.eye(3))
+            torch.testing.assert_close(tr.scale_xyz(),torch.ones(3))
+            self.assertLess(event["max_abs_vertex_error"],1e-6)
+            np.testing.assert_allclose(meshio.read(event["mesh_path"]).points,baked.numpy(),atol=1e-7)
+            self.assertEqual(set(g["name"] for g in t.optimizer.param_groups),
+                             {"inn_network","global_translation","global_quaternion","global_raw_scale"})
+            for value in t.optimizer.state.values():
+                for item in value.values():
+                    if torch.is_tensor(item):
+                        self.assertEqual(torch.count_nonzero(item).item(),0)
+            self.assertFalse(t._xyz.requires_grad)
+            self.assertFalse(t.deformation_code.requires_grad)

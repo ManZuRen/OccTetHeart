@@ -68,7 +68,10 @@ def parse_args():
         metavar=("Z", "Y", "X"),
         help="Block size used by the 3D tetra occupancy renderer.",
     )
-    parser.add_argument("--tetra-chunk-size", type=int, default=512, help="Tetrahedra processed per block chunk.")
+    parser.add_argument("--tetra-chunk-size", type=int, default=512, help="Legacy serial chunk size; batched default is 4x this many block-tet assignments.")
+    parser.add_argument("--block-pair-batch-size", type=int, default=int(os.environ.get("OCC_BLOCK_PAIR_BATCH_SIZE","2048")), help="Block-tetra assignments processed concurrently per GPU batch.")
+    parser.add_argument("--max-pair-voxels", type=int, default=int(os.environ.get("OCC_MAX_PAIR_VOXELS","4194304")), help="Cap candidate pair-voxel evaluations per batch.")
+    parser.add_argument("--occupancy-backend",choices=("batched","serial"),default=os.environ.get("OCC_OCCUPANCY_BACKEND","batched"),help="Batched GPU implementation or original serial reference.")
     parser.add_argument("--loss-roi-z-mode", choices=("gt_nonempty_slices", "union", "full"), default="gt_nonempty_slices",
                         help="Full evaluates all NIfTI voxels; union crops to mesh+label bbox; gt_nonempty_slices uses labelled Z extent.")
     parser.add_argument("--adaptive-support", action="store_true", help="Use per-cell bounds for --boundary-thresh instead of a scalar padding.")
@@ -113,7 +116,7 @@ def parse_args():
         metavar=("SX", "SY", "SZ"),
         help="Experiment: multiply loaded mesh coordinates by these xyz signs/scales before training, e.g. -1 -1 1.",
     )
-    parser.add_argument("--optimize-global-transform", dest="optimize_global_transform", action="store_true", default=None)
+    parser.add_argument("--optimize-global-transform", dest="optimize_global_transform", action="store_true", default=True)
     parser.add_argument("--no-optimize-global-transform", dest="optimize_global_transform", action="store_false")
     parser.add_argument("--global-translation-lr", type=float, default=1e-3)
     parser.add_argument("--global-rotation-lr", type=float, default=1e-4)
@@ -144,9 +147,6 @@ def parse_args():
     pipe = PipelineParams(parser)
     opt = OptimizationParams(parser)
     args = parser.parse_args()
-    if args.optimize_global_transform is None:
-        # Historical vertex/hybrid behavior remains available; pure NVP defaults to no global optimization.
-        args.optimize_global_transform = args.deformation_mode != "nvp"
     return args, pipe.extract(args), opt.extract(args)
 
 
@@ -459,6 +459,9 @@ def _forward_soft_volume_occ(args, tets, volume_shape_zyx, spacing_xyz, grid_ori
         boundary_thresh=args.boundary_thresh,
         soft_boundary_width=args.soft_boundary_width,
         adaptive_support=args.adaptive_support,
+        block_pair_batch_size=getattr(args,"block_pair_batch_size",None),
+        max_pair_voxels=getattr(args,"max_pair_voxels",4194304),
+        occupancy_backend=getattr(args,"occupancy_backend","batched"),
         global_gate_thresh=args.global_gate_thresh,
         global_gate_steepness=args.global_gate_steepness,
     )
@@ -564,9 +567,10 @@ def _bake_current_deformation_and_reset_nvp(
                 f"Rebase currently expects root-vertex training only, but got baked vertices {tuple(baked_vertices.shape)} "
                 f"and base xyz {tuple(tets._xyz.shape)}."
             )
-        tets._xyz.data.copy_(baked_vertices)
+        tets._xyz.copy_(baked_vertices)
         if global_transform is not None:
-            global_transform.bake_center()
+            # The new local NVP coordinate frame is the baked mesh itself.
+            global_transform.center.copy_(baked_vertices.mean(dim=0))
             global_transform.reset_identity()
 
     baked_vertices_np = baked_vertices.cpu().numpy().astype(np.float32)
@@ -576,11 +580,17 @@ def _bake_current_deformation_and_reset_nvp(
     tets.reset_inn(reinit_args)
     _configure_deformation(tets, reinit_args.deformation_mode)
     with torch.no_grad():
-        rebased_vertices = tets.get_vertices(lod)
+        rebased_local = tets.get_vertices(lod)
+        rebased_vertices = rebased_local
         if global_transform is not None:
             rebased_vertices = global_transform(rebased_vertices)
         rebase_max_vertex_error = float((rebased_vertices-baked_vertices).abs().max())
-    tets.boundary_initial_vertices = tets.get_vertices(lod).detach().clone()
+        tolerance = max(1e-6, 1e-5 * float(baked_vertices.abs().max()))
+        if getattr(reinit_args,"model_type","NVP") == "NVP" and (
+            not np.isfinite(rebase_max_vertex_error) or rebase_max_vertex_error > tolerance
+        ):
+            raise RuntimeError(f"Rebase changed geometry by {rebase_max_vertex_error:.6g}; expected identity within {tolerance:.6g}")
+    tets.boundary_initial_vertices = rebased_local.detach().clone()
     print(f"[rebase-continuity] iter={iteration} max_abs_vertex_error={rebase_max_vertex_error:.8g}",flush=True)
     _zero_global_transform_optimizer_state(tets.optimizer, global_transform)
     _decay_global_transform_lrs(tets.optimizer, decay=0.5)
@@ -598,7 +608,7 @@ def _bake_current_deformation_and_reset_nvp(
     z0, y0, x0 = [int(v) for v in roi_info["start_idx_zyx"]]
     z1, y1, x1 = [int(v) for v in roi_info["end_idx_zyx"]]
     gt_mask_roi_zyx = gt_mask_zyx[z0:z1, y0:y1, x0:x1]
-    gt_occ = torch.from_numpy(gt_mask_roi_zyx).cuda().unsqueeze(0)
+    gt_occ = torch.from_numpy(gt_mask_roi_zyx).to(baked_vertices.device).unsqueeze(0)
 
     return {
         "iteration": int(iteration),
@@ -1033,7 +1043,8 @@ def main():
         profile_mark("logging_rebase")
         if profile_this:
             print(f"[profile] iter={iteration} " + " ".join(f"{k}={v:.1f}ms" for k,v in phase_times.items())
-                  + f" blocks={pred_pkg['stats']['num_nonempty_blocks']} pairs={pred_pkg['stats']['num_block_assignments']}", flush=True)
+                  + f" blocks={pred_pkg['stats']['num_nonempty_blocks']} pairs={pred_pkg['stats']['num_block_assignments']} "
+                  f"pair_batches={pred_pkg['stats']['num_pair_batches']} backend={pred_pkg['stats']['occupancy_backend']}", flush=True)
 
     final_mesh_path = Path(model_path) / "tetra_final_soft_volume_rebase.msh"
     _export_current_tetra_mesh_with_global(tets, final_mesh_path, tets.current_lod_depth, global_transform, source_mesh)
@@ -1103,6 +1114,9 @@ def main():
         "loss_roi_valid_z_end": roi_info["loss_roi_valid_z_end"],
         "loss_roi_valid_z_count": int(roi_info["loss_roi_valid_z_count"]),
         "block_size_zyx": [int(v) for v in args.block_size],
+        "occupancy_backend": args.occupancy_backend,
+        "block_pair_batch_size": args.block_pair_batch_size,
+        "max_pair_voxels": args.max_pair_voxels,
         "tetra_chunk_size": int(args.tetra_chunk_size),
         "alpha": float(args.alpha),
         "alpha_final": float(args.alpha_final),
