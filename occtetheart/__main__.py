@@ -9,6 +9,7 @@ COMMANDS = {
     "visualize": "occtetheart/visualize.py",
     "video": "occtetheart/video.py",
     "surface-baseline": "occtetheart/surface_baseline.py",
+    "volume-baseline": "occtetheart/volume_baseline.py",
     "fit": "train_tet_soft_volume_rebase_nvp_global_clean.py",
     "acdc": "batch_train_acdc_shift_corrected_global_clean.py",
     "ghd": "batch_train_acdc_testing_ghd_global_clean.py",
@@ -34,7 +35,7 @@ def main():
             print(f"  {key:16} {script}" + (" (default: nvp)" if key == "fit" else ""))
         return 0 if command in ("--help", "-h") else 2
     args = sys.argv[2:]
-    if command in ("prepare", "demo", "visualize", "video", "surface-baseline"):
+    if command in ("prepare", "demo", "visualize", "video", "surface-baseline", "volume-baseline"):
         os.execv(sys.executable, [sys.executable, "-m", "occtetheart." + command.replace("-", "_"), *args])
     if command == "fit" and not any(x == "--deformation-mode" or x.startswith("--deformation-mode=") for x in args):
         args = ["--deformation-mode", "nvp", *args]

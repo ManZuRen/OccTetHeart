@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.16)
+project(occ_vvf LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(BUILD_SANDBOX OFF CACHE BOOL "" FORCE)
+set(USE_OPENMP ON CACHE BOOL "" FORCE)
+set(GEOGRAM_LIB_ONLY ON CACHE BOOL "" FORCE)
+set(GEOGRAM_WITH_GRAPHICS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${VVF_SOURCE}" vvf_core)
+# Only build the published GeoGram surface-fitting executable.
+add_subdirectory("${VVF_SOURCE}/examples/geogram" geogram_example)
