@@ -89,6 +89,9 @@ def parse_args():
     parser.add_argument("--lambda-volume-l1", type=float, default=0.5, help="Weight of the L1 loss on the rendered occupancy volume.")
     parser.add_argument("--save-every", type=int, default=200, help="Compatibility argument. Metrics are recorded every iteration.")
     parser.add_argument("--checkpoint-every", type=int, default=1000, help="Iterations between checkpoints. Set <= 0 to disable.")
+    parser.add_argument("--sharpness-start-fraction",type=float,default=0.5,help="Fraction of training holding initial alpha/bias; 0 ramps from the start.")
+    parser.add_argument("--quality-schedule",choices=("step","linear"),default="step",help="Legacy switch at lambda_quality_final_iter or continuous quality ramp.")
+    parser.add_argument("--quality-ramp-start",type=float,default=0.25,help="Fraction of training holding initial quality weight before linear ramp.")
     parser.add_argument("--snapshot-every", type=int, default=0, help="Export actual post-step meshes every N iterations, 0 disables.")
     parser.add_argument("--save-final-volume", action="store_true", help="Export final soft/hard occupancy volumes as NIfTI/NPY.")
     parser.add_argument("--rebase-every", type=int, default=100, help="Bake the current NVP deformation into the tetra base mesh every N iterations.")
@@ -464,7 +467,7 @@ def _final_hard_dice_render_args(args) -> Namespace:
 
 def _scheduled_train_render_args(args, iteration: int, total_iterations: int) -> Namespace:
     render_args = Namespace(**vars(args))
-    hold_iterations = max(1, total_iterations // 2)
+    hold_iterations = max(1, int(total_iterations * args.sharpness_start_fraction))
     if iteration <= hold_iterations:
         ratio = 0.0
     elif total_iterations <= hold_iterations:
@@ -479,6 +482,15 @@ def _scheduled_train_render_args(args, iteration: int, total_iterations: int) ->
         float(args.halfspace_bias_final) - float(args.halfspace_bias)
     )
     return render_args
+
+
+def _scheduled_quality_weight(args, opt, iteration, total_iterations):
+    """Absolute training iteration; never restart at rebase."""
+    if args.quality_schedule == "step":
+        return float(opt.lambda_quality_final if iteration > opt.lambda_quality_final_iter else opt.lambda_quality)
+    hold = max(1, int(total_iterations * args.quality_ramp_start))
+    ratio = min(1.0, max(0.0, (iteration-hold)/max(1,total_iterations-hold)))
+    return float(opt.lambda_quality + ratio * (opt.lambda_quality_final-opt.lambda_quality))
 
 
 def _hard_dice_from_occ(pred_occ: torch.Tensor, gt_occ: torch.Tensor, binary_thresh: float) -> float:
@@ -586,6 +598,10 @@ def main():
         raise ValueError("--tetra-chunk-size must be positive.")
     if min(args.block_size) <= 0:
         raise ValueError("--block-size values must be positive.")
+    if not (0 <= args.sharpness_start_fraction < 1 and 0 <= args.quality_ramp_start < 1):
+        raise ValueError("Schedule hold fractions must be in [0,1).")
+    if min(opt.lambda_quality,opt.lambda_quality_final)<0:
+        raise ValueError("Quality weights must be nonnegative.")
     if args.rebase_every <= 0:
         raise ValueError("--rebase-every must be positive.")
     if args.template_msh is None and args.mesh is None:
@@ -681,6 +697,7 @@ def main():
         f"mode={args.render_mode} "
         f"rebase_every={args.rebase_every}"
     )
+    print(f"[quality-schedule] mode={args.quality_schedule} weight={opt.lambda_quality:g}->{opt.lambda_quality_final:g} threshold={opt.quality_threshold:g} ramp_start={args.quality_ramp_start:g}",flush=True)
     if global_transform is not None:
         print(
             "[global-transform] "
@@ -746,6 +763,7 @@ def main():
             else float(init_full_volume_hard_dice_score),
             "l1_loss": float(init_l1_loss.item()),
             "quality_loss": 0.0,
+            "quality_weight": float(opt.lambda_quality),
             "surface_smooth_loss": 0.0,
             "surface_dihedral_loss": 0.0,
             "reg_loss": 0.0,
@@ -803,11 +821,9 @@ def main():
         if opt.lambda_relu_tet > 0.0:
             reg_loss = reg_loss + opt.lambda_relu_tet * tets.signed_volume_tet_loss()
 
-        if opt.lambda_quality > 0.0:
-            if iteration > opt.lambda_quality_final_iter:
-                quality_loss = opt.lambda_quality_final * tets.compute_quality_loss(threshold=opt.quality_threshold)
-            else:
-                quality_loss = opt.lambda_quality * tets.compute_quality_loss(threshold=opt.quality_threshold)
+        quality_weight = _scheduled_quality_weight(args,opt,iteration,total_iterations)
+        if quality_weight > 0.0:
+            quality_loss = quality_weight * tets.compute_quality_loss(threshold=opt.quality_threshold)
         else:
             quality_loss = torch.tensor(0.0, device="cuda")
 
@@ -855,6 +871,7 @@ def main():
                 "soft_dice_score": float(soft_dice_score),
                 "l1_loss": float(l1_loss.item()),
                 "quality_loss": float(quality_loss.item()),
+                "quality_weight": quality_weight,
                 "surface_smooth_loss": float(surface_smooth_loss.item()),
                 "surface_smooth_weight": float(surface_smooth_weight),
                 "surface_disp_lap_loss": float(surface_disp_lap_loss.item()),
@@ -880,6 +897,7 @@ def main():
                 tb_writer.add_scalar("soft_volume_rebase_train/soft_dice_score", snapshot["soft_dice_score"], iteration)
                 tb_writer.add_scalar("soft_volume_rebase_train/l1_loss", snapshot["l1_loss"], iteration)
                 tb_writer.add_scalar("soft_volume_rebase_train/quality_loss", snapshot["quality_loss"], iteration)
+                tb_writer.add_scalar("soft_volume_rebase_train/quality_weight", quality_weight, iteration)
                 tb_writer.add_scalar("soft_volume_rebase_train/surface_smooth_loss", snapshot["surface_smooth_loss"], iteration)
                 tb_writer.add_scalar("soft_volume_rebase_train/surface_dihedral_loss", snapshot["surface_dihedral_loss"], iteration)
                 tb_writer.add_scalar("soft_volume_rebase_train/reg_loss", snapshot["reg_loss"], iteration)
@@ -902,6 +920,7 @@ def main():
                     "Loss": f"{snapshot['ema_total_loss']:.6f}",
                     "SoftDice": f"{snapshot['soft_dice_score']:.5f}",
                     "Alpha": f"{snapshot['alpha']:.1f}",
+                    "QWeight": f"{quality_weight:.3f}",
                     "Bias": f"{snapshot['halfspace_bias']:.4f}",
                     "Blocks": snapshot["num_nonempty_blocks"],
                     "Tets": snapshot["num_active_tetrahedra"],
@@ -1029,8 +1048,9 @@ def main():
         "halfspace_bias": float(args.halfspace_bias),
         "halfspace_bias_final": float(args.halfspace_bias_final),
         "sharpness_schedule": str(args.sharpness_schedule),
-        "alpha_schedule": f"hold_first_half_then_{args.sharpness_schedule}",
-        "halfspace_bias_schedule": f"hold_first_half_then_{args.sharpness_schedule}",
+        "alpha_schedule": f"hold_then_{args.sharpness_schedule}",
+        "halfspace_bias_schedule": f"hold_then_{args.sharpness_schedule}",
+        "sharpness_start_fraction": args.sharpness_start_fraction,
         "initial_hard_dice_alpha": float(final_hard_dice_args.alpha),
         "initial_hard_dice_halfspace_bias": float(final_hard_dice_args.halfspace_bias),
         "final_hard_dice_alpha": float(final_hard_dice_args.alpha),
@@ -1056,7 +1076,16 @@ def main():
         "lambda_global_rotation": float(args.lambda_global_rotation),
         "lambda_global_scale": float(args.lambda_global_scale),
         "final_global_transform": _global_transform_summary(global_transform),
+        "lambda_quality": float(opt.lambda_quality),
         "lambda_quality_final": float(opt.lambda_quality_final),
+        "lambda_quality_final_iter": int(opt.lambda_quality_final_iter),
+        "quality_threshold": float(opt.quality_threshold),
+        "quality_schedule": args.quality_schedule,
+        "quality_ramp_start": args.quality_ramp_start,
+        "lambda_relu_tet": float(opt.lambda_relu_tet),
+        "inn_lr_init": float(opt.inn_lr_init),
+        "position_lr_init": float(opt.position_lr_init),
+        "proj_type": pipe.proj_type,
         "lambda_surface_smooth": float(opt.lambda_surface_smooth),
         "lambda_surface_dihedral": float(opt.lambda_surface_dihedral),
         "rebase_every": int(args.rebase_every),

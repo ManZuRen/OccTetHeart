@@ -86,7 +86,7 @@ python -m occtetheart dice --mesh "$RUN/tetra_final_world.msh" --mesh-space worl
 |---|---|
 | deformation-mode nvp（新 fit 默认） | 固定参考顶点，优化共享 NVP + 全局变换；记录 NVP 梯度 |
 | vertex / hybrid | 关闭 NVP、直接优化点 / 同时优化点和 NVP；旧脚本的默认保持 vertex |
-| alpha / alpha-final, halfspace-bias / halfspace-bias-final | 占据过渡和偏置调度，前半固定、后半变化 |
+| alpha / alpha-final, halfspace-bias / halfspace-bias-final | 占据过渡和偏置调度，可通过 sharpness-start-fraction 指定初始保持比例 |
 | render-mode、block-size Z Y X、tetra-chunk-size | 聚合、分块、显存控制；adaptive-support 以单元阈值扩充候选范围，非精确截断 |
 | loss-roi-z-mode | 完整标注用 union，稀疏切片用 gt_nonempty_slices（不能处理任意缺失切片） |
 | rebase-every | 将当前形变写入参考顶点、重置网络；连接关系不变 |
@@ -140,3 +140,15 @@ CUDA_VISIBLE_DEVICES=0 python -m occtetheart demo --case tube \
 ```
 
 初始和每个保存帧都是真实当前网格：第 0 帧来自模型初始化状态，后续是实际 optimizer.step 后、Rebase 前的网格，最后一帧是最终网格。不会对起终点插值。自动生成 `optimization.mp4`（需 ffmpeg，否则 GIF）、`trajectory/iter_*.msh`、`trajectory_dice.json`。视频左侧为网格与目标体素中心，右侧切片为四面体的独立几何硬占据（橙：漏拟合，蓝：多拟合，绿：重合）；其中 Dice 为独立几何硬 Dice，不是训练中的软 Dice。可用 `python -m occtetheart video --run-dir "$RUN"` 重新生成。旧实验没有保存轨迹时不能恢复逐迭代真实视频，需重跑时加 `--snapshot-every 5`。一般拟合默认关闭轨迹导出以节省空间；视频渲染针对小型案例，真实病人全分辨率逐帧占据计算较慢。
+
+### 管状案例：联合粗到细调度
+
+默认 Rebase 间隔改为 100。该案例的 RMS 质量中位数初始约 0.557、构造目标约 0.422；以旧阈值 0.8 和权重 3 直接优化会强烈惩罚目标形变。新 demo 默认 `alpha: 32→160`、`bias: 0.05→0.005`，从第一步到最后一步线性变化；质量权重 `0.1→1.0`，前 25% 保持 0.1，其余线性上升。所有调度使用全局迭代号，不在 Rebase 后重启。翻转与表面正则保持原值。此权重是针对 tube 的起始实验配置，尚需 GPU 验证，不能泛化为全部病例的最佳权重。
+
+```bash
+python -m occtetheart demo --case tube --output-root "$ROOT/outputs/tube_schedule_$(date +%Y%m%d_%H%M%S)" \
+    --fit --iterations 300 --rebase-every 100 --mode nvp \
+    --lambda-quality 0.1 --lambda-quality-final 1.0 --quality-ramp-start 0.25 --snapshot-every 5
+```
+
+`--mode vertex` 为旧代码实际优化模式的对照；其余条件保持一致。通用 fit 使用 `--lambda_quality` / `--lambda_quality_final`、`--quality-schedule linear`、`--quality-ramp-start 0.25`、`--sharpness-start-fraction 0` 显式开启调度。未指定新参数的历史调用继续使用原阶跃质量权重与前半固定的占据调度。权重及损失均记入 loss_history.jsonl。
