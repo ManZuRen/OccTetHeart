@@ -1,4 +1,5 @@
 import tempfile
+from tests.artifacts import artifact_dir
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -107,7 +108,7 @@ class Geometry(unittest.TestCase):
     def test_render_round_trip(self):
         import json
         from render_tet_soft_volume import main
-        with tempfile.TemporaryDirectory() as temp:
+        with artifact_dir('render_round_trip') as temp:
             path = Path(temp)
             affine = np.diag([-2., 3., 4., 1.])
             mask = np.zeros((9, 11, 13), dtype=np.uint8)

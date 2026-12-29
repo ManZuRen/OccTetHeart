@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
+from tests.artifacts import artifact_dir
 
 import meshio
 import nibabel as nib
@@ -36,7 +36,7 @@ def main():
 
 
 def check_fit():
-    with tempfile.TemporaryDirectory() as tmp:
+    with artifact_dir('cuda_fit') as tmp:
         root = Path(tmp)
         msh = root / "test.msh"
         nii = root / "test.nii.gz"

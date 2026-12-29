@@ -67,6 +67,7 @@ The script creates a project venv and installs PyTorch 2.5.1+cu124, tiny-cuda-nn
 - Select an interpreter or toolkit with `PYTHON=python3.11 CUDA_HOME=/usr/local/cuda-12.4 bash scripts/setup.sh`.
 - Set `TCNN_SRC` to a local recursive tiny-cuda-nn v2.0 checkout if the server cannot clone GitHub. PyPI and PyTorch wheel access or equivalent caches are still needed. Set `MAX_JOBS=2` to reduce compiler memory use.
 - For CPU checks and rendering, use `bash scripts/setup.sh --cpu-test` and `source .venv-cpu/bin/activate`. The trainers require CUDA.
+- Set `OCC_TEST_OUTPUT_DIR=/your/output/smoke_tests` to keep the render round-trip and CUDA fit meshes, masks and summaries. Each run gets a unique directory and is retained after the tests exit. This works with `scripts/setup.sh` and with `python -m unittest discover -s tests -v` / `python -m tests.cuda_smoke` directly. Without the variable, these tests clean up their temporary files.
 - Re-run the numerical diagnostics with `python -m tests.probe_occupancy`. See [experiment notes](EXPERIMENTS.md) before comparing to older runs.
 
 ## Code map
