@@ -57,7 +57,7 @@ def parse_args():
         "--sharpness-schedule",
         type=str,
         default="linear",
-        choices=("linear", "stage"),
+        choices=("linear", "stage", "phases"),
         help="Training-time alpha/bias schedule after the first half: linear interpolation or stage-wise updates at rebase boundaries.",
     )
     parser.add_argument(
@@ -90,7 +90,11 @@ def parse_args():
     parser.add_argument("--save-every", type=int, default=200, help="Compatibility argument. Metrics are recorded every iteration.")
     parser.add_argument("--checkpoint-every", type=int, default=1000, help="Iterations between checkpoints. Set <= 0 to disable.")
     parser.add_argument("--sharpness-start-fraction",type=float,default=0.5,help="Fraction of training holding initial alpha/bias; 0 ramps from the start.")
-    parser.add_argument("--quality-schedule",choices=("step","linear"),default="step",help="Legacy switch at lambda_quality_final_iter or continuous quality ramp.")
+    parser.add_argument("--phase-breaks",nargs=2,type=float,default=(1/3,2/3),help="Fraction boundaries for three constant phases.")
+    parser.add_argument("--alpha-mid",type=float,default=32.0)
+    parser.add_argument("--halfspace-bias-mid",type=float,default=.025)
+    parser.add_argument("--lambda-quality-mid",type=float,default=.2)
+    parser.add_argument("--quality-schedule",choices=("step","linear","phases"),default="step",help="Legacy switch at lambda_quality_final_iter or continuous quality ramp.")
     parser.add_argument("--quality-ramp-start",type=float,default=0.25,help="Fraction of training holding initial quality weight before linear ramp.")
     parser.add_argument("--snapshot-every", type=int, default=0, help="Export actual post-step meshes every N iterations, 0 disables.")
     parser.add_argument("--save-final-volume", action="store_true", help="Export final soft/hard occupancy volumes as NIfTI/NPY.")
@@ -465,8 +469,19 @@ def _final_hard_dice_render_args(args) -> Namespace:
     return eval_args
 
 
+def _phase_index(args, iteration, total_iterations):
+    # 300 steps, boundaries 1/3, 2/3: 1..100, 101..200, 201..300.
+    bounds = [int(round(total_iterations*x)) for x in args.phase_breaks]
+    return 0 if iteration<=bounds[0] else (1 if iteration<=bounds[1] else 2)
+
+
 def _scheduled_train_render_args(args, iteration: int, total_iterations: int) -> Namespace:
     render_args = Namespace(**vars(args))
+    if args.sharpness_schedule == "phases":
+        k = _phase_index(args,iteration,total_iterations)
+        render_args.alpha = (args.alpha,args.alpha_mid,args.alpha_final)[k]
+        render_args.halfspace_bias = (args.halfspace_bias,args.halfspace_bias_mid,args.halfspace_bias_final)[k]
+        return render_args
     hold_iterations = max(1, int(total_iterations * args.sharpness_start_fraction))
     if iteration <= hold_iterations:
         ratio = 0.0
@@ -486,6 +501,8 @@ def _scheduled_train_render_args(args, iteration: int, total_iterations: int) ->
 
 def _scheduled_quality_weight(args, opt, iteration, total_iterations):
     """Absolute training iteration; never restart at rebase."""
+    if args.quality_schedule == "phases":
+        return float((opt.lambda_quality,args.lambda_quality_mid,opt.lambda_quality_final)[_phase_index(args,iteration,total_iterations)])
     if args.quality_schedule == "step":
         return float(opt.lambda_quality_final if iteration > opt.lambda_quality_final_iter else opt.lambda_quality)
     hold = max(1, int(total_iterations * args.quality_ramp_start))
@@ -556,7 +573,13 @@ def _bake_current_deformation_and_reset_nvp(
 
     tets.reset_inn(reinit_args)
     _configure_deformation(tets, reinit_args.deformation_mode)
+    with torch.no_grad():
+        rebased_vertices = tets.get_vertices(lod)
+        if global_transform is not None:
+            rebased_vertices = global_transform(rebased_vertices)
+        rebase_max_vertex_error = float((rebased_vertices-baked_vertices).abs().max())
     tets.boundary_initial_vertices = tets.get_vertices(lod).detach().clone()
+    print(f"[rebase-continuity] iter={iteration} max_abs_vertex_error={rebase_max_vertex_error:.8g}",flush=True)
     _zero_global_transform_optimizer_state(tets.optimizer, global_transform)
     _decay_global_transform_lrs(tets.optimizer, decay=0.5)
     tets.optimizer.zero_grad(set_to_none=True)
@@ -582,6 +605,7 @@ def _bake_current_deformation_and_reset_nvp(
         "gt_occ": gt_occ,
         "baked_tetra": baked_tetra,
         "baked_global_transform": baked_global_transform,
+        "max_abs_vertex_error": rebase_max_vertex_error,
     }
 
 
@@ -600,7 +624,9 @@ def main():
         raise ValueError("--block-size values must be positive.")
     if not (0 <= args.sharpness_start_fraction < 1 and 0 <= args.quality_ramp_start < 1):
         raise ValueError("Schedule hold fractions must be in [0,1).")
-    if min(opt.lambda_quality,opt.lambda_quality_final)<0:
+    if not 0 < args.phase_breaks[0] < args.phase_breaks[1] < 1:
+        raise ValueError("Phase boundaries must be strictly increasing in (0,1).")
+    if min(opt.lambda_quality,opt.lambda_quality_final,args.lambda_quality_mid)<0:
         raise ValueError("Quality weights must be nonnegative.")
     if args.rebase_every <= 0:
         raise ValueError("--rebase-every must be positive.")
@@ -966,6 +992,7 @@ def main():
                         "roi_valid_z_start": roi_info["loss_roi_valid_z_start"],
                         "roi_valid_z_end": roi_info["loss_roi_valid_z_end"],
                         "baked_global_transform": rebase_event["baked_global_transform"],
+                        "max_abs_vertex_error": rebase_event["max_abs_vertex_error"],
                         "global_transform_lrs": _global_transform_lrs(tets.optimizer),
                     }
                 )
@@ -1051,6 +1078,10 @@ def main():
         "alpha_schedule": f"hold_then_{args.sharpness_schedule}",
         "halfspace_bias_schedule": f"hold_then_{args.sharpness_schedule}",
         "sharpness_start_fraction": args.sharpness_start_fraction,
+        "phase_breaks": list(args.phase_breaks),
+        "alpha_mid": args.alpha_mid,
+        "halfspace_bias_mid": args.halfspace_bias_mid,
+        "lambda_quality_mid": args.lambda_quality_mid,
         "initial_hard_dice_alpha": float(final_hard_dice_args.alpha),
         "initial_hard_dice_halfspace_bias": float(final_hard_dice_args.halfspace_bias),
         "final_hard_dice_alpha": float(final_hard_dice_args.alpha),

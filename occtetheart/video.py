@@ -20,6 +20,9 @@ def make_video(run, fps=12):
     run=Path(run)
     meta=json.loads((run/"training_summary.json").read_text())
     paths=sorted((run/"trajectory").glob("iter_*.msh"))
+    is_surface = not paths
+    if is_surface:
+        paths=sorted((run/"trajectory").glob("iter_*.obj"))
     if len(paths)<2:
         raise ValueError("No optimization trajectory. Rerun fit with --snapshot-every 1.")
     gtpath=run/"gt_mask.nii.gz"
@@ -49,11 +52,22 @@ def make_video(run, fps=12):
         pts=mesh.points
         lo=np.minimum(lo,(pts/scale).min(0))
         hi=np.maximum(hi,(pts/scale).max(0))
-        pred=rasterize_tets(pts,cells,ref["size_xyz"],spacing)
+        if is_surface:
+            with np.load(path.with_suffix(".npz")) as cached:
+                pred=cached["mask"]
+            if pred.shape!=gt.shape:
+                raise ValueError("Surface snapshot mask shape mismatch")
+        else:
+            pred=rasterize_tets(pts,cells,ref["size_xyz"],spacing)
         tp=int((gt & pred).sum())
         pc=int(pred.sum())
-        signed=np.linalg.det(pts[cells[:,1:]]-pts[cells[:,0,None]])/6
-        abs_volume=float(np.abs(signed).sum())
+        if is_surface:
+            tr=pts[mesh.get_cells_type("triangle")]
+            abs_volume=abs(float((tr[:,0]*np.cross(tr[:,1],tr[:,2])).sum()/6))
+            signed=np.empty(0)
+        else:
+            signed=np.linalg.det(pts[cells[:,1:]]-pts[cells[:,0,None]])/6
+            abs_volume=float(np.abs(signed).sum())
         if initial_abs_volume is None:
             initial_abs_volume=abs_volume
         if initial_abs_volume<=0:
@@ -61,7 +75,7 @@ def make_video(run, fps=12):
         records.append(dict(iteration=int(path.stem.split("_")[-1]),geometric_dice=2*tp/(gcount+pc),
                             pred_voxels=pc,gt_voxels=gcount,false_positive_voxels=pc-tp,false_negative_voxels=gcount-tp,
                             occupancy_volume_ratio=pc/gcount,tet_abs_volume_ratio=abs_volume/initial_abs_volume,
-                            negative_tets=int((signed<0).sum()),zero_tets=int((signed==0).sum())))
+                            negative_tets=None if is_surface else int((signed<0).sum()),zero_tets=None if is_surface else int((signed==0).sum())))
         slices.append([np.take(pred,mid[a],axis=a).T.copy() for a in axes])
     (run/"trajectory_dice.json").write_text(json.dumps(records,indent=2))
     pad=max((hi-lo).max()*.08,.01)
@@ -78,7 +92,7 @@ def make_video(run, fps=12):
     tet_ratio=np.array([r["tet_abs_volume_ratio"] for r in records])
     curve.plot(it,dice_vals,color="#168bba",alpha=.8,label="Geometric Dice")
     ratio_ax.plot(it,occ_ratio,color="#d88422",label="Occupied voxels / GT")
-    ratio_ax.plot(it,tet_ratio,color="#8b5bb8",label="Sum |tet volume| / initial",linestyle="--")
+    ratio_ax.plot(it,tet_ratio,color="#8b5bb8",label=("Enclosed signed volume magnitude / initial" if is_surface else "Sum |tet volume| / initial"),linestyle="--")
     curve.set(xlim=(it[0],max(it[-1],it[0]+1)),ylim=(0,1.02),xlabel="Optimizer iteration",ylabel="Dice")
     ratio_ax.set_ylim(0,max(1.1,float(max(occ_ratio.max(),tet_ratio.max()))*1.06))
     ratio_ax.set_ylabel("Volume ratio")
@@ -92,7 +106,7 @@ def make_video(run, fps=12):
     with writer.saving(fig,str(video),120):
         for i,path in enumerate(paths):
             mesh=meshio.read(path)
-            v,f=surface(mesh)
+            v,f=(mesh.points,mesh.get_cells_type("triangle")) if is_surface else surface(mesh)
             r=records[i]
             ax.clear()
             ax.scatter(*xyz.T,color="#e8a241",s=2,alpha=.14,depthshade=False)
@@ -116,7 +130,7 @@ def make_video(run, fps=12):
             cursor.set_data([r["iteration"]],[r["geometric_dice"]])
             fig.suptitle(
                 f"Iteration {r['iteration']:04d} / {meta['iterations']}  |  Dice {r['geometric_dice']:.4f}  |  "
-                f"FP {r['false_positive_voxels']}  FN {r['false_negative_voxels']}  |  negative tets {r['negative_tets']}",
+                f"FP {r['false_positive_voxels']}  FN {r['false_negative_voxels']}" + ("" if is_surface else f"  |  negative tets {r['negative_tets']}"),
                 fontsize=14)
             for _ in range(fps if i in (0,len(paths)-1) else 1):
                 writer.grab_frame()

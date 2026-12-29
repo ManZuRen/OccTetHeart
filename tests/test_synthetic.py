@@ -36,3 +36,29 @@ class Synthetic(unittest.TestCase):
         self.assertGreater(q[200],q[199])
         a.quality_schedule="step"
         self.assertAlmostEqual(_scheduled_quality_weight(a,o,300,300),.1)
+
+    def test_three_constant_phases_and_affine_bake(self):
+        from argparse import Namespace
+        import torch
+        from train_tet_soft_volume_rebase_nvp_global_clean import (
+            GlobalAnisotropicTransform,_scheduled_train_render_args,_scheduled_quality_weight)
+        a=Namespace(phase_breaks=(1/3,2/3),alpha=16.,alpha_mid=32.,alpha_final=100.,
+                    halfspace_bias=.05,halfspace_bias_mid=.025,halfspace_bias_final=.005,
+                    sharpness_schedule="phases",quality_schedule="phases",lambda_quality_mid=.2)
+        o=Namespace(lambda_quality=.05,lambda_quality_final=1.)
+        for i,alpha,bias,q in ((1,16,.05,.05),(100,16,.05,.05),(101,32,.025,.2),
+                              (200,32,.025,.2),(201,100,.005,1.),(300,100,.005,1.)):
+            r=_scheduled_train_render_args(a,i,300)
+            self.assertAlmostEqual(r.alpha,alpha)
+            self.assertAlmostEqual(r.halfspace_bias,bias)
+            self.assertAlmostEqual(_scheduled_quality_weight(a,o,i,300),q)
+        tr=GlobalAnisotropicTransform(np.zeros(3),.5,2.,device="cpu")
+        v=torch.tensor([[.1,.2,.3],[-.1,.05,.2]])
+        with torch.no_grad():
+            tr.translation.copy_(torch.tensor([.01,.02,-.03]))
+            tr.quaternion.copy_(torch.tensor([.9,0,.2,.1]))
+            tr.raw_scale.add_(torch.tensor([.2,-.3,.4]))
+            baked=tr(v).clone()
+            tr.bake_center()
+            tr.reset_identity()
+            torch.testing.assert_close(tr(baked),baked,atol=1e-7,rtol=1e-6)

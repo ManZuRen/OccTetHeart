@@ -75,6 +75,7 @@ def main():
     p.add_argument("--rebase-every",type=int,default=100)
     p.add_argument("--lambda-quality",type=float,default=None)
     p.add_argument("--lambda-quality-final",type=float,default=None)
+    p.add_argument("--lambda-quality-mid",type=float,default=.2)
     p.add_argument("--quality-threshold",type=float,default=.8)
     p.add_argument("--quality-ramp-start",type=float,default=.25)
     p.add_argument("--global-transform",action=argparse.BooleanOptionalAction,default=True,
@@ -85,14 +86,15 @@ def main():
     if a.fit:
         global_enabled = a.global_transform
         extra = [] if global_enabled else ["--no-optimize-global-transform"]
-        q0 = a.lambda_quality if a.lambda_quality is not None else (.1 if a.case=="tube" else 3.)
+        q0 = a.lambda_quality if a.lambda_quality is not None else (.05 if a.case=="tube" else 3.)
         q1 = a.lambda_quality_final if a.lambda_quality_final is not None else (1. if a.case=="tube" else 3.)
         extra += ["--lambda_quality",str(q0),"--lambda_quality_final",str(q1),
-                  "--quality_threshold",str(a.quality_threshold),"--quality-schedule","linear",
+                  "--quality_threshold",str(a.quality_threshold),"--quality-schedule",("phases" if a.case=="tube" else "linear"),
+                  "--lambda-quality-mid",str(a.lambda_quality_mid),
                   "--quality-ramp-start",str(a.quality_ramp_start)]
         if a.case=="tube":
-            extra += ["--alpha","32","--alpha-final","160","--halfspace-bias","0.05","--halfspace-bias-final","0.005",
-                      "--sharpness-start-fraction","0.0"]
+            extra += ["--alpha","16","--alpha-mid","32","--alpha-final","100","--halfspace-bias","0.05",
+                      "--halfspace-bias-mid","0.025","--halfspace-bias-final","0.005","--sharpness-schedule","phases"]
         subprocess.run([sys.executable, "-m", "occtetheart", "fit",
                         "--mesh", str(root/"source_local.msh"), "--mesh-space", "local",
                         "--label-nifti", str(root/"target.nii.gz"), "--label-value", "1",
