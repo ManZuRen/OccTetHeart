@@ -11,7 +11,11 @@ SNAPSHOT="${SNAPSHOT_EVERY:-1}"
 OUT="${OUT:-$ROOT/outputs/compare_$(date +%Y%m%d_%H%M%S)}"
 CASE_DIR="${CASE_DIR:-$OUT/case}"
 command -v "$SURFACE_PY" >/dev/null || { echo 'Run scripts/setup_surface_baselines.sh first'; exit 1; }
-"$SURFACE_PY" -c 'from pytorch3d import _C; import torch_scatter' || { echo 'Run scripts/setup_surface_baselines.sh first'; exit 1; }
+# Import torch first to load libc10/libtorch before native extensions.
+"$SURFACE_PY" -c 'import torch; from pytorch3d import _C; import torch_scatter; print("[comparison] torch", torch.__version__, "CUDA", torch.version.cuda)' || {
+  echo "Surface dependency import failed with $SURFACE_PY; check the traceback above (not necessarily a missing installation)." >&2
+  exit 1
+}
 mkdir -p "$OUT"
 if [[ ! -d "$CASE_DIR" ]]; then
   "$OCC_PY" -m occtetheart demo --case tube --output-root "$CASE_DIR" --fit --iterations "$ITERATIONS" --rebase-every 100 --snapshot-every "$SNAPSHOT"
