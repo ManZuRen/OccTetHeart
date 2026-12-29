@@ -6,15 +6,26 @@ ROOT="${ROOT:-/mnt/nas/PrivateSpace/limingxuan/z/OccTetHeart}"
 THIRD="${OCC_SURFACE_ROOT:-$ROOT/third_party}"
 PY="${SURFACE_PY:-python}"
 mkdir -p "$THIRD"
+# Prefer the server CA bundle (PIP_CERT / GIT_SSL_CAINFO). On explicitly
+# requested proxy workarounds, scope insecure TLS to this script and hosts.
+git_public=(git)
+if [[ "${OCC_INSECURE_SSL:-0}" == 1 ]]; then
+  export PIP_TRUSTED_HOST="${PIP_TRUSTED_HOST:-} pypi.org files.pythonhosted.org pypi.nvidia.com download.pytorch.org download-r2.pytorch.org data.pyg.org"
+  git_public+=( -c http.https://github.com/.sslVerify=false )
+  echo "[warning] TLS certificate verification bypassed for listed pip hosts and public GitHub clones in this run only." >&2
+fi
+export PYTHONDONTWRITEBYTECODE=1
 checkout() {
-  local repo="$1" sha="$2" path="$THIRD/$1"
-  if [[ ! -d "$path/.git" ]]; then git clone "https://github.com/Luo-Yihao/$repo.git" "$path"; fi
+  local repo="$1" sha="$2" owner="$3" path="$THIRD/$1"
+  if [[ ! -d "$path/.git" ]]; then "${git_public[@]}" clone "https://github.com/$owner/$repo.git" "$path"; fi
   if [[ -n "$(git -C "$path" status --porcelain)" ]]; then echo "Dirty upstream checkout: $path" >&2; exit 1; fi
-  git -C "$path" fetch origin "$sha"
+  if ! git -C "$path" cat-file -e "$sha^{commit}" 2>/dev/null; then
+    "${git_public[@]}" -C "$path" fetch origin "$sha"
+  fi
   git -C "$path" checkout --detach "$sha"
 }
-checkout DOPH 6f86203981aa26c8c5d418eaf7aea36dccb3c23d
-checkout GHDHeart f150dbd6fedbdedce656be2012f784870b41c2ce
+checkout DOPH 6f86203981aa26c8c5d418eaf7aea36dccb3c23d Luo-Yihao
+checkout GHDHeart f150dbd6fedbdedce656be2012f784870b41c2ce Luo-Yihao
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda-12.4}"
 export PATH="$CUDA_HOME/bin:$PATH"
 export MAX_JOBS="${MAX_JOBS:-4}"
@@ -29,16 +40,18 @@ from pathlib import Path
 d={x.metadata["Name"]:x.version for x in m.distributions() if x.metadata.get("Name")}
 Path(sys.argv[1]).write_text("".join(f"{n}=={v}\n" for n,v in sorted(d.items())))
 PY
-"$PY" -m pip install -c "$CONSTRAINT" iopath fvcore ninja pybind11 einops trimesh torch_geometric
+"$PY" -m pip install -c "$CONSTRAINT" iopath fvcore ninja setuptools wheel pybind11 einops trimesh torch_geometric
 if ! "$PY" -c 'import torch_scatter' 2>/dev/null; then
-  "$PY" -m pip install -c "$CONSTRAINT" --no-deps --only-binary=:all: torch_scatter \
+  "$PY" -m pip install -c "$CONSTRAINT" --no-index --no-deps --only-binary=:all: 'torch_scatter==2.1.2+pt25cu124' \
     -f https://data.pyg.org/whl/torch-2.5.0+cu124.html
 fi
-if ! "$PY" -c 'from pytorch3d import _C; from pytorch3d.structures import Meshes' 2>/dev/null; then
+if ! "$PY" -c 'import torch; from pytorch3d import _C; from pytorch3d.structures import Meshes' 2>/dev/null; then
   nvcc --version | grep -q 'release 12\.4,'
   # No ABI-mismatched old wheel. Build against the currently installed Torch.
-  FORCE_CUDA=1 "$PY" -m pip install -c "$CONSTRAINT" --no-build-isolation --no-deps \
-    'git+https://github.com/facebookresearch/pytorch3d.git@v0.7.9'
+  checkout pytorch3d 33824be3cbc87a7dd1db0f6a9a9de9ac81b2d0ba facebookresearch
+  echo "[build] PyTorch3D v0.7.9 against current PyTorch/CUDA; this can take several minutes."
+  FORCE_CUDA=1 "$PY" -m pip install -v -c "$CONSTRAINT" --no-build-isolation --no-deps \
+    "$THIRD/pytorch3d"
 fi
 # GHD imports probreg from core (even when this experiment does not run CPD).
 if ! "$PY" -c 'from probreg import cpd' 2>/dev/null; then

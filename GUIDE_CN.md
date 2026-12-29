@@ -173,6 +173,8 @@ Rebase 把 NVP 与全局变换后的实际顶点写回基础顶点，再把全�
 ```bash
 export ROOT=/mnt/nas/PrivateSpace/limingxuan/z/OccTetHeart
 bash scripts/setup_surface_baselines.sh
+# 若服务器代理导致自签名证书错误（优先配置可信 CA），本次安装可临时放行：
+# OCC_INSECURE_SSL=1 bash scripts/setup_surface_baselines.sh
 CUDA_VISIBLE_DEVICES=0 bash scripts/run_surface_comparison.sh
 ```
 
@@ -180,6 +182,6 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/run_surface_comparison.sh
 - https://github.com/Luo-Yihao/DOPH ，commit 6f86203981aa26c8c5d418eaf7aea36dccb3c23d
 - https://github.com/Luo-Yihao/GHDHeart ，commit f150dbd6fedbdedce656be2012f784870b41c2ce
 
-脚本将原仓库独立克隆到 $ROOT/third_party，复用当前 Python/PyTorch2.5.1/CUDA12.4，并约束所有已安装包版本；仅补装缺少的依赖。PyTorch3D v0.7.9 从源码编译，torch-scatter 使用匹配的 cu124 wheel；不使用原项目过期的 CUDA11.8 二进制。安装脚本运行依赖导入和 CUDA 梯度检查。该组合需服务器实际验证，若新版 PyTorch3D 与现有 Torch 不兼容，脚本会报错而不是降级主环境。使用原作者实际拟合采用的近似绕数（非精确实心角；后者在闭合网格上梯度趋零）。DOPH 使用官方 winding_occupancy + 直接表面顶点/全局变换，GHDHeart 使用官方 GHDmesh、混合图拉普拉斯特征基（36）与 Winding_Occupancy、全局变换。两者使用适配器将正负 NIfTI 全网格体素作为监督、统一 Dice+0.5 L1 和轻微表面 Laplacian；使用全局 Dice 精确分块梯度，不沿用 GHD 原病例 CPD、抽样和心肌厚度约束。属于原始核心的控制变量对照，不是逐项复现官方完整心脏实验。两者输出表面，不输出体网格或内部单元质量。
+脚本将原仓库独立克隆到 $ROOT/third_party，复用当前 Python/PyTorch2.5.1/CUDA12.4，并约束所有已安装包版本；仅补装缺少的依赖。PyTorch3D v0.7.9（33824be）从源码编译，torch-scatter 固定 2.1.2+pt25cu124 官方 wheel；OCC_INSECURE_SSL=1 仅在本次脚本内对指定 pip 源与公开 GitHub clone/fetch 放行证书校验，不修改全局 SSL 配置（存在下载被篡改风险）；不使用原项目过期的 CUDA11.8 二进制。安装脚本运行依赖导入和 CUDA 梯度检查。该组合需服务器实际验证，若新版 PyTorch3D 与现有 Torch 不兼容，脚本会报错而不是降级主环境。使用原作者实际拟合采用的近似绕数（非精确实心角；后者在闭合网格上梯度趋零）。DOPH 使用官方 winding_occupancy + 直接表面顶点/全局变换，GHDHeart 使用官方 GHDmesh、混合图拉普拉斯特征基（36）与 Winding_Occupancy、全局变换。两者使用适配器将正负 NIfTI 全网格体素作为监督、统一 Dice+0.5 L1 和轻微表面 Laplacian；使用全局 Dice 精确分块梯度，不沿用 GHD 原病例 CPD、抽样和心肌厚度约束。属于原始核心的控制变量对照，不是逐项复现官方完整心脏实验。两者输出表面，不输出体网格或内部单元质量。
 
 默认创建同一个 tube 案例，并依次运行 OccTetHeart / DOPH / GHDHeart，各自保存轨迹视频、结果、硬 Dice、FP/FN。comparison.json 汇总，若 ffmpeg 可用再生成横向 comparison.mp4。可通过 ITERATIONS、SNAPSHOT_EVERY、OCC_PY、SURFACE_PY 配置。指定 CASE_DIR 可重用已有案例和已完成的 OccTetHeart 实验（核对其参数）；默认新建案例保证新三阶段配置。独立几何评估中表面使用实心角绕数，体网格使用单元并集；同一正常封闭模板下初始结果完全相同（0.7841548）。对于翻转/自交后的网格两种几何语义可能不同。时间含义：表面 optimizer_wall_time_sec 不含轨迹评估，OccTetHeart training_loop_wall_time_sec 包含网格保存与 rebase，不能直接当成严格同口径速度排名。官方运行依赖 CUDA 及 PyTorch3D，当前 CPU 环境仅测试阶段调度、Rebase 变换连续性、表面精确评估与视频输入输出，未跑完整官方训练。
