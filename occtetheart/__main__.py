@@ -7,6 +7,7 @@ COMMANDS = {
     "prepare": "occtetheart/prepare.py",
     "demo": "occtetheart/demo.py",
     "visualize": "occtetheart/visualize.py",
+    "video": "occtetheart/video.py",
     "fit": "train_tet_soft_volume_rebase_nvp_global_clean.py",
     "acdc": "batch_train_acdc_shift_corrected_global_clean.py",
     "ghd": "batch_train_acdc_testing_ghd_global_clean.py",
@@ -32,7 +33,7 @@ def main():
             print(f"  {key:16} {script}" + (" (default: nvp)" if key == "fit" else ""))
         return 0 if command in ("--help", "-h") else 2
     args = sys.argv[2:]
-    if command in ("prepare", "demo", "visualize"):
+    if command in ("prepare", "demo", "visualize", "video"):
         os.execv(sys.executable, [sys.executable, "-m", f"occtetheart.{command}", *args])
     if command == "fit" and not any(x == "--deformation-mode" or x.startswith("--deformation-mode=") for x in args):
         args = ["--deformation-mode", "nvp", *args]

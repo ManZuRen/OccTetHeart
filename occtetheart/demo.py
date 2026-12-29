@@ -12,7 +12,7 @@ import numpy as np
 from occtetheart.geometry import load_volume, coordinate_transform, transformed_mesh, write_mesh
 
 
-def make_demo(root):
+def make_demo(root, case="box"):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=False)
     # A connected 2x2x2 hexahedral lattice split into 48 tetrahedra.
@@ -43,6 +43,10 @@ def make_demo(root):
     target = vertices * stretch + shift
     points = (np.moveaxis(np.indices(shape), 0, -1) - (np.array(shape)-1)/2)*spacing*.01
     labels = (np.abs((points-shift)/stretch) <= .065).all(axis=-1).astype(np.uint8)
+    if case == "tube":
+        from occtetheart.synthetic import tube
+        vertices,target,cells,shape,spacing,labels=tube()
+        affine[:3,:3]=direction@np.diag(spacing)
     label = root/"target.nii.gz"
     image = nib.Nifti1Image(labels, affine)
     image.header.set_xyzt_units("mm")
@@ -53,7 +57,8 @@ def make_demo(root):
     write_mesh(root/"source_world.msh", transformed_mesh(mesh, coordinate_transform(volume, "local", "world-mm", .01)))
     write_mesh(root/"target_local.msh", meshio.Mesh(target, [("tetra", cells)]))
     (root/"demo.json").write_text(json.dumps(dict(label_value=1, scale=.01, source_space="local",
-                                                  shift=shift.tolist(), stretch=stretch.tolist()), indent=2))
+                                                  case=case, shift=shift.tolist() if case=="box" else None,
+                                                  stretch=stretch.tolist() if case=="box" else None), indent=2))
     return root
 
 
@@ -63,17 +68,26 @@ def main():
     p.add_argument("--fit", action="store_true", help="Run the real CUDA fitting trainer")
     p.add_argument("--iterations", type=int, default=100)
     p.add_argument("--mode", choices=("nvp", "vertex", "hybrid"), default="nvp")
+    p.add_argument("--case",choices=("box","tube"),default="tube")
+    p.add_argument("--snapshot-every",type=int,default=5)
+    p.add_argument("--global-transform",action=argparse.BooleanOptionalAction,default=None,
+                   help="Default: on for box, off for non-affine tube")
     a = p.parse_args()
-    root = make_demo(a.output_root.resolve())
+    root = make_demo(a.output_root.resolve(),a.case)
     print(f"[demo] {root}", flush=True)
     if a.fit:
+        global_enabled = a.global_transform if a.global_transform is not None else a.case=="box"
+        extra = [] if global_enabled else ["--no-optimize-global-transform"]
+        if a.case=="tube":
+            extra += ["--alpha","64","--alpha-final","160","--halfspace-bias","0.025","--halfspace-bias-final","0.005"]
         subprocess.run([sys.executable, "-m", "occtetheart", "fit",
                         "--mesh", str(root/"source_local.msh"), "--mesh-space", "local",
                         "--label-nifti", str(root/"target.nii.gz"), "--label-value", "1",
                         "--iterations", str(a.iterations), "--deformation-mode", a.mode,
                         "--rebase-every", "50", "--render-mode", "prob_union",
                         "--adaptive-support", "--loss-roi-z-mode", "union",
-                        "--save-final-volume", "--model-path", str(root/"fit")], check=True)
+                        "--save-final-volume", "--model-path", str(root/"fit"),
+                        "--snapshot-every",str(a.snapshot_every),*extra], check=True)
         runs = list((root/"fit").glob("*/training_summary.json"))
         if (root/"fit"/"training_summary.json").exists():
             runs.append(root/"fit"/"training_summary.json")
@@ -81,6 +95,8 @@ def main():
             raise RuntimeError(f"Expected one fit result in {root/'fit'}, found {len(runs)}")
         subprocess.run([sys.executable, "-m", "occtetheart", "visualize", "--run-dir",
                         str(runs[0].parent)], check=True)
+        if a.snapshot_every>0:
+            subprocess.run([sys.executable,"-m","occtetheart","video","--run-dir",str(runs[0].parent)],check=True)
 
 
 if __name__ == "__main__":

@@ -89,6 +89,7 @@ def parse_args():
     parser.add_argument("--lambda-volume-l1", type=float, default=0.5, help="Weight of the L1 loss on the rendered occupancy volume.")
     parser.add_argument("--save-every", type=int, default=200, help="Compatibility argument. Metrics are recorded every iteration.")
     parser.add_argument("--checkpoint-every", type=int, default=1000, help="Iterations between checkpoints. Set <= 0 to disable.")
+    parser.add_argument("--snapshot-every", type=int, default=0, help="Export actual post-step meshes every N iterations, 0 disables.")
     parser.add_argument("--save-final-volume", action="store_true", help="Export final soft/hard occupancy volumes as NIfTI/NPY.")
     parser.add_argument("--rebase-every", type=int, default=100, help="Bake the current NVP deformation into the tetra base mesh every N iterations.")
     parser.add_argument("--deformation-mode", choices=("vertex", "nvp", "hybrid"), default="vertex",
@@ -773,6 +774,10 @@ def main():
     training_loop_start_time = time.perf_counter()
 
     nvp_gradient_checks = []
+    snapshot_dir=Path(model_path)/"trajectory"
+    if args.snapshot_every>0:
+        snapshot_dir.mkdir(exist_ok=True)
+        _export_current_tetra_mesh_with_global(tets,snapshot_dir/"iter_000000.msh",tets.current_lod_depth,global_transform,source_mesh)
     for iteration in progress_bar:
         tets.update_learning_rate(iteration)
         tets.alpha_ratio = 1.0
@@ -835,6 +840,9 @@ def main():
         _sanitize_gradients(tets)
         tets.optimizer.step()
         tets.optimizer.zero_grad(set_to_none=True)
+
+        if args.snapshot_every>0 and (iteration==1 or iteration%args.snapshot_every==0 or iteration==total_iterations):
+            _export_current_tetra_mesh_with_global(tets,snapshot_dir/f"iter_{iteration:06d}.msh",tets.current_lod_depth,global_transform,source_mesh)
 
         with torch.no_grad():
             soft_dice_score = 1.0 - float(dice_loss.item())
@@ -994,6 +1002,7 @@ def main():
         "label_nifti": os.path.abspath(args.label_nifti),
         "label_value": int(args.label_value),
         "iterations": total_iterations,
+        "snapshot_every": args.snapshot_every,
         "volume_shape_zyx": [int(v) for v in gt_mask_zyx.shape],
         "render_spacing_xyz": spacing_xyz.astype(np.float32).tolist(),
         "source_spacing_xyz_mm": np.asarray(volume["spacing"], dtype=np.float32).tolist(),

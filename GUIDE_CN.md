@@ -23,7 +23,7 @@ CUDA_VISIBLE_DEVICES=0 python -m occtetheart demo --output-root "$D" --fit --ite
 # 仅生成数据（无 GPU）：去掉 --fit，可使用相同的后续 prepare/render/dice 命令
 ```
 
-合成案例有 48 个四面体、27 个顶点；目标为形变后的二值体素（标签 1），NIfTI 带非零物理原点、旋转与反射方向。输出 `source_local.msh`、`source_world.msh`、`target_local.msh`、`target.nii.gz` 及拟合目录 `fit/`。
+合成实验默认使用 `--case tube`：336 个顶点、1152 个四面体、贯通内腔，具有弯曲、扭转、截面变化和局部隆起；默认关闭全局变换，不做 ICP，以检验局部非刚性拟合。原始简单盒子用 `--case box`（48 个四面体、27 个顶点，仅整体缩放加平移，默认开启全局变换）。两种案例的目标均为二值体素（标签 1），NIfTI 带非零物理原点、旋转与反射方向。输出 `source_local.msh`、`source_world.msh`、`target_local.msh`、`target.nii.gz` 及拟合目录 `fit/`。
 
 ## 2. 坐标契约：不要混淆坐标变换与配准
 
@@ -130,3 +130,13 @@ python -m occtetheart visualize --run-dir "$RUN"
 默认生成 `$RUN/visualization/`：**`scene.html` 是主要入口**，下载到本地用 Chrome/Edge 打开即可（离线 WebGL2、旋转/缩放/平移、单独切换初始/最终网格和预测/目标占据）。`initial.obj` / `final.obj` 为四面体外边界（OBJ 不含体单元，原 MSH 不变）；`pred_occupied.ply` / `gt_occupied.ply` 为全部占据体素中心；`pred_mask.nii.gz` / `gt_mask.nii.gz` 和可用的 `pred_occ.nii.gz` 为同网格硬/软占据；`comparison.png` 为初始/最终网格、占据点与三向切片。OBJ 和 PLY 坐标均为 NIfTI RAS+ mm。PNG 点/面数量过大时仅预览采样，不减少导出数据。新 demo --fit 自动导出。
 
 旧实验未保存体积时先用 render 按该实验的最终评价参数重新渲染（注意 render 的 alpha、bias、mode、binary-thresh 与训练最终评价配置一致），再用 visualize --mesh / --gt-nifti / --pred-mask / --pred-occ / --output-dir 指定文件；默认网格为 local，显式 --mesh-space 可切换。
+
+### 真实优化过程视频
+
+```bash
+D="$ROOT/outputs/tube_$(date +%Y%m%d_%H%M%S)"
+CUDA_VISIBLE_DEVICES=0 python -m occtetheart demo --case tube \
+    --output-root "$D" --fit --iterations 300 --snapshot-every 5
+```
+
+初始和每个保存帧都是真实当前网格：第 0 帧来自模型初始化状态，后续是实际 optimizer.step 后、Rebase 前的网格，最后一帧是最终网格。不会对起终点插值。自动生成 `optimization.mp4`（需 ffmpeg，否则 GIF）、`trajectory/iter_*.msh`、`trajectory_dice.json`。视频左侧为网格与目标体素中心，右侧切片为四面体的独立几何硬占据（橙：漏拟合，蓝：多拟合，绿：重合）；其中 Dice 为独立几何硬 Dice，不是训练中的软 Dice。可用 `python -m occtetheart video --run-dir "$RUN"` 重新生成。旧实验没有保存轨迹时不能恢复逐迭代真实视频，需重跑时加 `--snapshot-every 5`。一般拟合默认关闭轨迹导出以节省空间；视频渲染针对小型案例，真实病人全分辨率逐帧占据计算较慢。
