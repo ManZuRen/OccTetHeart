@@ -16,16 +16,22 @@ command -v "$SURFACE_PY" >/dev/null || { echo 'Run scripts/setup_surface_baselin
   echo "Surface dependency import failed with $SURFACE_PY; check the traceback above (not necessarily a missing installation)." >&2
   exit 1
 }
+SUPPORT_ARGS=(--soft-boundary-width 0)
+DEMO_SUPPORT_ARGS=()
+if [[ "${ADAPTIVE_SUPPORT:-0}" == 1 ]]; then
+  SUPPORT_ARGS=(--adaptive-support)
+  DEMO_SUPPORT_ARGS=(--adaptive-support)
+fi
 mkdir -p "$OUT"
 if [[ ! -d "$CASE_DIR" ]]; then
-  "$OCC_PY" -m occtetheart demo --case tube --output-root "$CASE_DIR" --fit --iterations "$ITERATIONS" --rebase-every 100 --snapshot-every "$SNAPSHOT"
+  "$OCC_PY" -m occtetheart demo --case tube --output-root "$CASE_DIR" --fit --iterations "$ITERATIONS" --rebase-every 100 --snapshot-every "$SNAPSHOT" "${DEMO_SUPPORT_ARGS[@]}"
 fi
 # Reuse only if an actual completed fit is present; otherwise run current phased settings on the existing source.
 if ! find "$CASE_DIR/fit" -name training_summary.json -print -quit 2>/dev/null | grep -q .; then
   "$OCC_PY" -m occtetheart fit --mesh "$CASE_DIR/source_local.msh" --mesh-space local \
     --label-nifti "$CASE_DIR/target.nii.gz" --label-value 1 --model-path "$CASE_DIR/fit" \
     --iterations "$ITERATIONS" --rebase-every 100 --snapshot-every "$SNAPSHOT" --save-final-volume \
-    --render-mode prob_union --adaptive-support --loss-roi-z-mode full --optimize-global-transform \
+    --render-mode prob_union "${SUPPORT_ARGS[@]}" --loss-roi-z-mode full --optimize-global-transform \
     --alpha 16 --alpha-mid 32 --alpha-final 100 --halfspace-bias .05 --halfspace-bias-mid .025 --halfspace-bias-final .005 \
     --sharpness-schedule phases --lambda_quality .05 --lambda-quality-mid .2 --lambda_quality_final 1 --quality-schedule phases
 fi
