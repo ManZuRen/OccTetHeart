@@ -50,9 +50,13 @@ def check_fit():
                         "--iterations", "2", "--rebase-every", "1", "--save-final-volume",
                         "--model-path", tmp, "--adaptive-support", "--loss-roi-z-mode", "union"], check=True)
         result = json.loads(next(root.rglob("training_summary.json")).read_text())
+        if result["deformation_mode"] != "nvp" or not any(
+            item["norm"] > 0 for item in result["nvp_gradient_checks"]
+        ):
+            raise RuntimeError("Main fit did not backpropagate a nonzero NVP gradient")
         if result["rebase_count"] != 1 or not np.isfinite(result["hard_dice_score"]):
             raise RuntimeError("Failed rebase or invalid final Dice")
-        if not Path(result["tetra_final_path"]).is_file():
+        if not all(Path(result[key]).is_file() for key in ("tetra_final_path", "tetra_final_world_path", "tetra_initial_local_path")):
             raise RuntimeError("No final mesh exported")
         print("Two-step CUDA fit, rebase and export passed.")
 

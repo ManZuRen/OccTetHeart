@@ -4,6 +4,7 @@ from argparse import ArgumentParser
 
 import numpy as np
 import torch
+from occtetheart.geometry import SPACES
 
 from gaussian_renderer.tetra_soft_occ_grid import render_occ_volume_from_tetrahedra
 from gaussian_renderer.volume_grid import binary_dice_loss_3d
@@ -21,6 +22,7 @@ def parse_args():
     parser = ArgumentParser(description="Render a tetrahedral mesh into a 3D occupancy volume using half-space occupancy.")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--mesh", type=str, required=True, help="Input tetra mesh (.msh).")
+    parser.add_argument("--mesh-space", choices=SPACES, default=None)
     parser.add_argument("--mesh-is-local", action="store_true", help="Use for final meshes exported by training.")
     parser.add_argument("--gt-nifti", type=str, required=True, help="GT / reference NIfTI used for grid shape, direction, decimeter-scaled spacing, and export affine.")
     parser.add_argument("--label-value", type=int, default=2, help="Foreground label value inside the GT NIfTI. Use 1 for an already-binary mask.")
@@ -70,7 +72,10 @@ def main():
         gt_mask_zyx = (label_zyx > 0.0).astype(np.float32)
 
     spacing_xyz = _get_scaled_spacing_xyz(volume, scale=args.physical_scale)
-    training_tetra = _build_training_tetra(args.mesh, volume, apply_inv_direction=not args.mesh_is_local)
+    if args.mesh_space and args.mesh_is_local and args.mesh_space != "local":
+        raise ValueError("--mesh-is-local conflicts with --mesh-space")
+    space = args.mesh_space or ("local" if args.mesh_is_local else "centered-direction")
+    training_tetra = _build_training_tetra(args.mesh, volume, mesh_space=space, scale=args.physical_scale)
 
     if args.render_full_volume:
         render_shape_zyx = tuple(int(v) for v in gt_mask_zyx.shape)
@@ -157,7 +162,8 @@ def main():
         "source_spacing_xyz_mm": np.asarray(volume["spacing"], dtype=np.float32).tolist(),
         "render_spacing_xyz": np.asarray(spacing_xyz, dtype=np.float32).tolist(),
         "grid_origin_xyz": np.asarray(grid_origin_xyz, dtype=np.float32).tolist(),
-        "mesh_is_local": args.mesh_is_local,
+        "mesh_is_local": space == "local",
+        "mesh_space": space,
         "physical_scale": float(args.physical_scale),
         "alpha": float(args.alpha),
         "halfspace_bias": float(args.halfspace_bias),

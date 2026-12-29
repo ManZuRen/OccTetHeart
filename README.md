@@ -1,5 +1,7 @@
 # OccTetHeart
 
+**[中文部署与维护指南](GUIDE_CN.md)** — coordinate frames, preparation/ICP, synthetic demo, fitting and evaluation.
+
 OccTetHeart reconstructs cardiac tetrahedral volume meshes from 3D segmentation supervision. Starting from a template or an aligned tetrahedral mesh, it renders a differentiable occupancy field on the target NIfTI grid and optimizes the mesh with occupancy and geometric regularization losses.
 
 This repository contains the research implementation accompanying the OccTetHeart method. Run all commands from the repository root.
@@ -50,7 +52,7 @@ OccTetHeart uses:
 - non-inversion, tetrahedral quality, and boundary-surface regularization;
 - optional global translation, rotation and per-axis scaling and periodic mesh rebasing.
 
-The current paper-ready path uses `train_tet_soft_volume_rebase_nvp_global_clean.py`. The simpler trainer is retained for compatibility with the whole-heart workflow.
+The current fitting path uses `train_tet_soft_volume_rebase_nvp_global_clean.py`. The simpler trainer is retained for compatibility with the whole-heart workflow.
 
 ## Installation
 
@@ -96,7 +98,7 @@ Provide one of the following mesh inputs:
 - `--template-msh`: a template tetrahedral mesh registered to the target before optimization;
 - `--mesh`: an already aligned tetrahedral mesh; add `--mesh-is-local` if it is already in OccTetHeart's centered training coordinates.
 
-The default scale is `0.01`. Direct meshes must already be centered and scaled. By default their axes follow NIfTI directions. For a local mesh, including fitted output, pass `--mesh-is-local` to fit, render or dice. Keep the scale consistent across fitting (`--target-rescale`), rendering (`--physical-scale`) and geometric Dice (`--target-rescale`).
+The default scale is `0.01`. Specify `--mesh-space` explicitly: local, world-mm, voxel, image-mm or centered-direction (historical default). The preferred `prepare --register` route outputs local coordinates. `--mesh-is-local` is an alias for local. CLI fit defaults to NVP-only reference deformation; `--deformation-mode vertex` reproduces the old direct-vertex path, while historical scripts keep their original default. Keep the scale consistent across fitting (`--target-rescale`), rendering (`--physical-scale`) and geometric Dice (`--target-rescale`).
 
 ## Training
 

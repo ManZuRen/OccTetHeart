@@ -48,26 +48,16 @@ def _center_mesh_like_training_grid(
     output_path: Path,
     coordinate_scale: float,
 ) -> dict:
-    image = nib.load(str(label_nifti))
-    size_xyz = np.asarray(image.shape[:3], dtype=np.float64)
-    spacing_xyz = _spacing_xyz(image)
+    from occtetheart.geometry import load_volume, coordinate_transform, transformed_mesh, write_mesh
+    volume = load_volume(label_nifti)
+    size_xyz, spacing_xyz = volume["size_xyz"], volume["spacing"]
     center_mm_xyz = 0.5 * (size_xyz - 1.0) * spacing_xyz
-
     mesh = meshio.read(str(mesh_path))
-    points = np.asarray(mesh.points, dtype=np.float64).copy()
-    original_bbox_min = points[:, :3].min(axis=0)
-    original_bbox_max = points[:, :3].max(axis=0)
-    points[:, :3] = (points[:, :3] - center_mm_xyz[None, :]) * float(coordinate_scale)
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    centered = meshio.Mesh(
-        points=points,
-        cells=mesh.cells,
-        point_data=mesh.point_data,
-        cell_data=mesh.cell_data,
-        field_data=mesh.field_data,
-    )
-    meshio.write(str(output_path), centered, file_format="gmsh22", binary=True)
+    original_bbox_min = mesh.points[:, :3].min(axis=0)
+    original_bbox_max = mesh.points[:, :3].max(axis=0)
+    centered = transformed_mesh(mesh, coordinate_transform(volume, "image-mm", "local", coordinate_scale))
+    points = centered.points
+    write_mesh(output_path, centered)
 
     return {
         "input_mesh": str(mesh_path.resolve()),

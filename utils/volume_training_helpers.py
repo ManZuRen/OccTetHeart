@@ -34,68 +34,32 @@ except ImportError:
     MATPLOTLIB_FOUND = False
 
 
-def _squeeze_to_xyz(data: np.ndarray) -> np.ndarray:
-    array = np.asarray(data, dtype=np.float32)
-    if array.ndim == 3:
-        return array
-    if array.ndim == 4:
-        squeezed = np.squeeze(array)
-        if squeezed.ndim != 3:
-            raise ValueError(f"Expected a 3D volume or singleton 4D volume, got shape {array.shape}.")
-        return np.asarray(squeezed, dtype=np.float32)
-    raise ValueError(f"Expected a 3D volume or singleton 4D volume, got shape {array.shape}.")
+from occtetheart.geometry import (load_volume, grid_spacing, grid_origin,
+                                   space_to_local, transform_points, transform_cells)
 
 
 def _load_label_volume_compat(nifti_path: str) -> dict:
-    image = nib.load(nifti_path)
-    data_xyz = _squeeze_to_xyz(image.get_fdata(dtype=np.float32))
-    array_zyx = np.transpose(data_xyz, (2, 1, 0))
-
-    affine = np.asarray(image.affine, dtype=np.float32)
-    basis = affine[:3, :3]
-    spacing = np.linalg.norm(basis, axis=0).astype(np.float32)
-    safe_spacing = np.where(spacing > 0, spacing, 1.0).astype(np.float32)
-    direction = (basis / safe_spacing[None, :]).astype(np.float32)
-    origin = affine[:3, 3].astype(np.float32)
-
-    return {
-        "image": image,
-        "array": array_zyx,
-        "spacing": spacing,
-        "origin": origin,
-        "direction": direction,
-        "inv_direction": np.linalg.inv(direction).astype(np.float32),
-        "size_xyz": np.array(data_xyz.shape, dtype=np.int32),
-        "affine": affine,
-    }
+    return load_volume(nifti_path)
 
 
-def _build_training_tetra(mesh_path: str, volume: dict, apply_inv_direction: bool = True) -> BasicTetrahedra:
+def _build_training_tetra(mesh_path, volume, apply_inv_direction=True,
+                          mesh_space=None, scale=0.01):
     tetra = fetchmsh(mesh_path)
-    local_vertices = np.asarray(tetra.vertices, dtype=np.float32)
-    cells = np.asarray(tetra.cells, dtype=np.int32)
-    if apply_inv_direction:
-        inverse = np.asarray(volume["inv_direction"], dtype=np.float32)
-        local_vertices = local_vertices @ inverse.T
-        # A reflected coordinate basis reverses signed volumes. Preserve the
-        # input orientation and cell IDs by swapping two local corner indices.
-        if np.linalg.det(inverse) < 0:
-            cells = cells[:, [1, 0, 2, 3]].copy()
+    space = mesh_space or ("centered-direction" if apply_inv_direction else "local")
+    matrix = space_to_local(volume, space, scale)
     return BasicTetrahedra(
-        vertices=local_vertices.astype(np.float32),
-        cells=cells,
+        vertices=transform_points(tetra.vertices, matrix).astype(np.float32),
+        cells=transform_cells(tetra.cells, matrix).astype(np.int32),
         colors=tetra.colors,
     )
 
 
-def _get_scaled_spacing_xyz(volume: dict, scale: float = 0.01) -> np.ndarray:
-    return np.asarray(volume["spacing"], dtype=np.float32) * float(scale)
+def _get_scaled_spacing_xyz(volume, scale=0.01):
+    return grid_spacing(volume, scale).astype(np.float32)
 
 
-def _get_centered_grid_origin_xyz(size_xyz: np.ndarray, spacing_xyz: np.ndarray) -> np.ndarray:
-    size_xyz = np.asarray(size_xyz, dtype=np.float32)
-    spacing_xyz = np.asarray(spacing_xyz, dtype=np.float32)
-    return (-0.5 * (size_xyz - 1.0) * spacing_xyz).astype(np.float32)
+def _get_centered_grid_origin_xyz(size_xyz, spacing_xyz):
+    return grid_origin(size_xyz, spacing_xyz).astype(np.float32)
 
 
 def _compute_training_roi(

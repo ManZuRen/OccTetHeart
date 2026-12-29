@@ -1,0 +1,120 @@
+# OccTetHeart：部署、坐标与拟合
+
+新实验统一在仓库根目录用 `python -m occtetheart <命令>`。旧实验入口保留，避免破坏历史结果。无需 MRI 强度图或分割网络：输入为线性四面体网格和目标三维标签 NIfTI。
+
+## 1. 环境和最小实验
+
+已有环境直接激活，不要重复安装。新环境可用 CUDA 12.4 + PyTorch 2.5.1：
+
+```bash
+cd ~/projects/OccTetHeart
+export CUDA_HOME=/usr/local/cuda-12.4
+export PATH="$CUDA_HOME/bin:$PATH"
+export ROOT=/mnt/nas/PrivateSpace/limingxuan/z/OccTetHeart
+mkdir -p "$ROOT"/{data,templates,prepared,outputs}
+# 仅全新环境：CUDA_HOME=$CUDA_HOME OCC_TEST_OUTPUT_DIR="$ROOT/outputs/smoke" bash scripts/setup.sh
+# source .venv/bin/activate
+python -c 'import torch,tinycudann; print(torch.__version__,torch.version.cuda,torch.cuda.is_available())'
+python -m occtetheart --help
+
+# 不需要真实数据。新目录必须不存在；可以多次运行，结果不覆盖。
+D="$ROOT/outputs/demo_$(date +%Y%m%d_%H%M%S)"
+CUDA_VISIBLE_DEVICES=0 python -m occtetheart demo --output-root "$D" --fit --iterations 100
+# 仅生成数据（无 GPU）：去掉 --fit，可使用相同的后续 prepare/render/dice 命令
+```
+
+合成案例有 48 个四面体、27 个顶点；目标为形变后的二值体素（标签 1），NIfTI 带非零物理原点、旋转与反射方向。输出 `source_local.msh`、`source_world.msh`、`target_local.msh`、`target.nii.gz` 及拟合目录 `fit/`。
+
+## 2. 坐标契约：不要混淆坐标变换与配准
+
+设 NIfTI 仿射矩阵 A = [B,t]，体素索引 i=(x,y,z)，spacing s=列范数(B)，方向 D=B diag(1/s)，中心 c=(shape-1)/2，统一尺度 k=0.01（mm → dm）。拟合坐标为 **p=k·s⊙(i-c)**。真实物理坐标为 w=A·[i,1]，因此 w=D·p/k+A·[c,1] 的前三维。张量始终 ZYX；顶点、spacing、affine 始终 XYZ。
+
+| mesh-space | 含义 | 使用场景 |
+|---|---|---|
+| local | 中心化、缩放、沿体素轴 | 新配准输出、拟合最终网格 |
+| world-mm | NIfTI affine 定义的真实物理坐标（RAS+ mm） | 与 MRI 同坐标的网格 |
+| voxel | NIfTI 连续 voxel index，0-based | 体素网格抽取方法输出 |
+| image-mm | 体素轴正向 mm，原点为首个体素中心 | 旧 Iso2Mesh 等输出；确认来源 |
+| centered-direction | 已中心化且缩放，再乘 NIfTI 方向矩阵 | 历史注册输出（兼容旧默认） |
+
+`--mesh-is-local` 等价于 `--mesh-space local`。历史脚本未显式指定时仍按 centered-direction 处理，新命令应始终明确 mesh-space。非正交/剪切 affine 拒绝输入（先重采样）；非 mm 单位拒绝，未注明则假设 mm。发生坐标反射时统一交换局部单元的前两顶点，保持单元原有有向体积符号；不会擅自修复已存在的翻转。拟合不改变单元连接、数量、顺序；输出保留四面体 cell data（如 Gmsh physical tags）和点数据，不保留额外表面单元或原始 Gmsh 数值 ID。
+
+## 3. 数据准备与配准：两个互斥路径
+
+**已有对齐网格**：只作坐标变换，不改变形状（也可直接给 fit 的 mesh-space 参数）。
+
+```bash
+LABEL="$D/target.nii.gz"
+python -m occtetheart prepare --mesh "$D/source_world.msh" --label-nifti "$LABEL" \
+    --from-space world-mm --to-space local --output "$D/converted.msh"
+```
+
+**独立模板**：先粗尺度估计，再 PCA 轴排列/正旋转搜索 + trimmed similarity ICP；目标使用指定标签边界点，源使用四面体外边界的面积加权采样。新 prepare 输出 local；只做均匀缩放、旋转、平移，不形变内部。
+
+```bash
+python -m occtetheart prepare --mesh "$D/source_local.msh" --label-nifti "$LABEL" \
+    --register --labels 1 --template-scale auto --output "$D/aligned.msh"
+# --template-scale 0.01：已知模板为 mm；1：已知模板为拟合单位
+# --scale-min 0.35 --scale-max 2.5：在预缩放之后约束 ICP 倍率
+# --seed 42 --trim 0.88 --maxiter 120；稀疏切片可选 --z-constraint（local Z）
+```
+
+自动预缩放只是边界 RMS 尺寸比，不保证解剖对应；检查配准 JSON 的 mean_nn、p90_nn、缩放和 bbox，并用 dice/可视化验证。配准可使用多个标签，如 `--labels 2 3`；拟合监督仍是独立的 `--label-value`（-1 表示所有正值）。不要给独立模板同时使用 from-space，不要重复减中心或乘 0.01。JSON 保存变换矩阵/尺度/目标坐标，重新生成配准需新输出路径。
+
+## 4. 拟合和评价
+
+```bash
+python -m occtetheart fit --mesh "$D/aligned.msh" --mesh-space local \
+    --label-nifti "$LABEL" --label-value 1 --target-rescale 0.01 \
+    --model-path "$D/fit_registered" --iterations 100 --rebase-every 50 \
+    --deformation-mode nvp --render-mode prob_union --adaptive-support \
+    --loss-roi-z-mode union --save-final-volume
+
+python -m occtetheart render --mesh "$D/aligned.msh" --mesh-space local \
+    --gt-nifti "$LABEL" --label-value 1 --physical-scale 0.01 \
+    --mode prob_union --alpha 500 --halfspace-bias 0.005 --binary-thresh 0.7 \
+    --adaptive-support --render-full-volume --output-dir "$D/render"
+
+# 找到最新实验（训练输出默认有时间戳，实际路径在 [ok] output_dir 中）
+RUN=$(find "$D/fit_registered" -name training_summary.json -printf '%h\n' | sort | tail -1)
+python -m occtetheart quality --mesh "$RUN/tetra_final_soft_volume_rebase.msh"
+python -m occtetheart dice --mesh "$RUN/tetra_final_world.msh" --mesh-space world-mm \
+    --label-nifti "$LABEL" --label-value 1 --target-rescale 0.01 --output-dir "$RUN/geometric_dice"
+```
+
+| 参数/输出 | 作用 |
+|---|---|
+| deformation-mode nvp（新 fit 默认） | 固定参考顶点，优化共享 NVP + 全局变换；记录 NVP 梯度 |
+| vertex / hybrid | 关闭 NVP、直接优化点 / 同时优化点和 NVP；旧脚本的默认保持 vertex |
+| alpha / alpha-final, halfspace-bias / halfspace-bias-final | 占据过渡和偏置调度，前半固定、后半变化 |
+| render-mode、block-size Z Y X、tetra-chunk-size | 聚合、分块、显存控制；adaptive-support 以单元阈值扩充候选范围，非精确截断 |
+| loss-roi-z-mode | 完整标注用 union，稀疏切片用 gt_nonempty_slices（不能处理任意缺失切片） |
+| rebase-every | 将当前形变写入参考顶点、重置网络；连接关系不变 |
+| lambda-volume-dice / lambda-volume-l1 / lambda_quality / lambda_relu_tet / lambda_surface_smooth | 图像监督、质量、翻转、表面正则 |
+| tetra_initial_local.msh / tetra_final_soft_volume_rebase.msh / tetra_final_world.msh | 初始、最终拟合坐标、最终真实物理坐标 |
+| training_summary.json / final_evaluation.json / loss_history.jsonl | 参数、梯度、Dice、质量、耗时；完整体积 Dice 须启用 save-final-volume |
+
+新 fit 仅改变默认形变模式；旧全局训练脚本调用及 ACDC/Motion 批处理保持 vertex，历史结果不自动迁移。旧代码每轮 freeze_inn 实际绕过了 NVP；要验证论文形变应显式使用 nvp，且比较相同初始化、聚合、正则和评估域。全局变换的质量正则、原始半空间和历史损失调度没有重新设计。
+
+## 5. 代码入口、测试和维护
+
+| 修改目的 | 文件 |
+|---|---|
+| 核心坐标、NIfTI、网格转换和输出标签 | occtetheart/geometry.py |
+| 独立配准/转换入口、ICP 实现 | occtetheart/prepare.py、utils/template_registration.py |
+| 可持久化合成数据/真实拟合入口 | occtetheart/demo.py |
+| 主训练、全局形变/Rebase | train_tet_soft_volume_rebase_nvp_global_clean.py |
+| NVP、几何正则、顶点状态 | scene/nvp_model.py、scene/hierarchical_tetrahedra_model.py |
+| 半空间占据和分块计算 | gaussian_renderer/tetra_soft_occ_grid.py |
+| ROI、损失、NIfTI 输出 | utils/volume_training_helpers.py |
+| 独立几何 Dice 和单元质量 | compute_msh_nii_geometric_dice.py、eval_tet_mesh.py |
+| 历史 ACDC/GHD、Motion、whole 等 | occtetheart/acdc.py、batch_train_*.py、train_whole_heart_direct.py |
+
+```bash
+export OCC_TEST_OUTPUT_DIR="$ROOT/outputs/tests"
+python -m unittest discover -s tests -v
+python -m tests.cuda_smoke      # 实际 CUDA 网络梯度 + main fit/rebase
+python -m tests.probe_occupancy # 候选截断、内点占据和梯度捕获范围的合成诊断
+```
+
+部署前检查：同一参考 NIfTI、同一尺度、正确标签和坐标；初始网格不可离目标太远。独立绕数 Dice 假定有效封闭边界，不是单元重叠检测；负体积数也不等同于全局无自交。真实病例应另行做基线复现，当前重构没有验证论文指标。

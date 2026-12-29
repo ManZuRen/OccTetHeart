@@ -10,28 +10,13 @@ import numpy as np
 import torch
 
 
-def _load_label_volume(nifti_path: str) -> dict:
-    image = nib.load(nifti_path)
-    data_xyz = np.asarray(image.get_fdata(dtype=np.float32), dtype=np.float32)
-    if data_xyz.ndim == 4:
-        data_xyz = np.squeeze(data_xyz)
-    if data_xyz.ndim != 3:
-        raise ValueError(f"Expected 3D NIfTI volume, got shape {data_xyz.shape}.")
+from occtetheart.geometry import SPACES, load_volume, grid_spacing, grid_origin, space_to_local, transform_points
 
-    affine = np.asarray(image.affine, dtype=np.float32)
-    basis = affine[:3, :3]
-    spacing = np.linalg.norm(basis, axis=0).astype(np.float32)
-    safe_spacing = np.where(spacing > 0.0, spacing, 1.0).astype(np.float32)
-    direction = (basis / safe_spacing[None, :]).astype(np.float32)
 
-    return {
-        "image": image,
-        "array_zyx": np.transpose(data_xyz, (2, 1, 0)),
-        "spacing": spacing,
-        "direction": direction,
-        "inv_direction": np.linalg.inv(direction).astype(np.float32),
-        "size_xyz": np.asarray(data_xyz.shape, dtype=np.int32),
-    }
+def _load_label_volume(nifti_path):
+    volume = load_volume(nifti_path)
+    volume["array_zyx"] = volume["array"]
+    return volume
 
 
 def _read_tetra_mesh(mesh_path: str) -> tuple[np.ndarray, np.ndarray]:
@@ -83,10 +68,7 @@ def _extract_boundary_faces(cells: np.ndarray, vertices: np.ndarray) -> np.ndarr
     return np.asarray(boundary_faces, dtype=np.int64)
 
 
-def _centered_grid_origin_xyz(size_xyz: np.ndarray, spacing_xyz: np.ndarray) -> np.ndarray:
-    return (-0.5 * (np.asarray(size_xyz, dtype=np.float64) - 1.0) * np.asarray(spacing_xyz, dtype=np.float64)).astype(
-        np.float64
-    )
+_centered_grid_origin_xyz = grid_origin
 
 
 def _make_grid_points_zyx(shape_zyx: tuple[int, int, int], origin_xyz: np.ndarray, spacing_xyz: np.ndarray) -> np.ndarray:
@@ -220,6 +202,7 @@ def parse_args():
     parser.add_argument("--label-nifti", required=True, help="Reference label NIfTI.")
     parser.add_argument("--label-value", type=int, default=2, help="Foreground label. Use -1 for any nonzero label.")
     parser.add_argument("--target-rescale", type=float, default=0.01, help="Scale applied to NIfTI spacing, matching OccTetHeart training.")
+    parser.add_argument("--mesh-space", choices=SPACES, default=None)
     parser.add_argument("--mesh-is-local", action="store_true", help="Mesh is already in OccTetHeart centered local-grid coordinates.")
     parser.add_argument("--winding-threshold", type=float, default=0.5)
     parser.add_argument("--backend", type=str, default="auto", choices=("auto", "torch_cuda", "numpy"))
@@ -233,11 +216,13 @@ def main():
     args = parse_args()
     volume = _load_label_volume(args.label_nifti)
     vertices, cells = _read_tetra_mesh(args.mesh)
-    if not args.mesh_is_local:
-        vertices = vertices @ np.asarray(volume["inv_direction"], dtype=np.float64).T
+    if args.mesh_space and args.mesh_is_local and args.mesh_space != "local":
+        raise ValueError("--mesh-is-local conflicts with --mesh-space")
+    space = args.mesh_space or ("local" if args.mesh_is_local else "centered-direction")
+    vertices = transform_points(vertices, space_to_local(volume, space, args.target_rescale))
 
     boundary_faces = _extract_boundary_faces(cells, vertices)
-    spacing_xyz = np.asarray(volume["spacing"], dtype=np.float64) * float(args.target_rescale)
+    spacing_xyz = grid_spacing(volume, args.target_rescale)
     origin_xyz = _centered_grid_origin_xyz(volume["size_xyz"], spacing_xyz)
     gt_zyx = np.asarray(volume["array_zyx"], dtype=np.float32)
     gt_mask = gt_zyx > 0.0 if int(args.label_value) < 0 else gt_zyx == float(args.label_value)
@@ -245,7 +230,7 @@ def main():
     print(
         "[mesh] "
         f"vertices={vertices.shape[0]} tetra={cells.shape[0]} boundary_faces={boundary_faces.shape[0]} "
-        f"mesh_is_local={bool(args.mesh_is_local)}"
+        f"mesh_space={space}"
     )
     print(
         "[grid] "
@@ -282,7 +267,8 @@ def main():
         "mesh": str(Path(args.mesh).resolve()),
         "label_nifti": str(Path(args.label_nifti).resolve()),
         "label_value": int(args.label_value),
-        "mesh_is_local": bool(args.mesh_is_local),
+        "mesh_is_local": space == "local",
+        "mesh_space": space,
         "target_rescale": float(args.target_rescale),
         "volume_shape_zyx": [int(v) for v in gt_mask.shape],
         "spacing_xyz": spacing_xyz.astype(np.float32).tolist(),

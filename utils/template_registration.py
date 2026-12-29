@@ -10,6 +10,7 @@ import nibabel as nib
 import numpy as np
 from scipy import ndimage
 from scipy.spatial import cKDTree
+from occtetheart.geometry import load_volume, foreground, grid_spacing, grid_origin
 
 
 def tetra_cells(mesh: meshio.Mesh) -> np.ndarray:
@@ -18,7 +19,7 @@ def tetra_cells(mesh: meshio.Mesh) -> np.ndarray:
         if block.type == "tetra":
             cells.append(np.asarray(block.data[:, :4], dtype=np.int64))
         elif block.type == "tetra10":
-            cells.append(np.asarray(block.data[:, :4], dtype=np.int64))
+            raise ValueError("Convert tetra10 to linear tetrahedra before registration")
     if not cells:
         raise RuntimeError("No tetra cells found in template mesh.")
     return np.vstack(cells)
@@ -34,7 +35,9 @@ def boundary_faces(tets: np.ndarray) -> np.ndarray:
                 counts[key] = (count + 1, first)
             else:
                 counts[key] = (1, face)
-    return np.asarray([face for _, (count, face) in counts.items() if count == 1], dtype=np.int64)
+    if any(count > 2 for count, _ in counts.values()):
+        raise ValueError("Non-manifold tetra face shared by more than two cells")
+    return np.asarray([face for _, (count, face) in counts.items() if count == 1], dtype=np.int64).reshape(-1, 3)
 
 
 def sample_triangles(vertices: np.ndarray, faces: np.ndarray, n: int, rng: np.random.Generator) -> np.ndarray:
@@ -43,7 +46,9 @@ def sample_triangles(vertices: np.ndarray, faces: np.ndarray, n: int, rng: np.ra
         np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]),
         axis=1,
     )
-    probs = areas / max(float(areas.sum()), 1e-12)
+    if len(areas) == 0 or not np.isfinite(areas).all() or areas.sum() <= 0:
+        raise ValueError("No nondegenerate boundary triangles to sample")
+    probs = areas / areas.sum()
     ids = rng.choice(len(faces), size=n, replace=True, p=probs)
     picked = triangles[ids]
     u = rng.random(n)
@@ -62,29 +67,22 @@ def label_boundary_direction_points_with_z_bounds(
     label_nii: Path,
     labels: Iterable[float],
     target_rescale: float,
+    target_space: str = "centered-direction",
 ) -> tuple[np.ndarray, dict]:
-    image = nib.load(str(label_nii))
-    label = image.get_fdata()
-    if label.ndim == 4:
-        label = np.squeeze(label, axis=-1)
-    if label.ndim != 3:
-        raise RuntimeError(f"Expected 3D or singleton-4D NIfTI label, got shape {label.shape}.")
-
-    mask = np.zeros(label.shape, dtype=bool)
-    for value in labels:
-        mask |= (label > 0.0) if float(value) < 0 else np.isclose(label, float(value))
+    volume = load_volume(label_nii)
+    mask = foreground(volume["array"].transpose(2, 1, 0), labels)
     eroded = ndimage.binary_erosion(mask, structure=ndimage.generate_binary_structure(3, 1), border_value=0)
-    boundary = mask & ~eroded
-    vox_xyz = np.argwhere(boundary).astype(np.float64)
+    vox_xyz = np.argwhere(mask & ~eroded).astype(np.float64)
     if vox_xyz.shape[0] < 100:
         raise RuntimeError(f"Too few boundary points in {label_nii}. Check --registration-labels.")
-
-    basis = np.asarray(image.affine[:3, :3], dtype=np.float64)
-    spacing = np.linalg.norm(basis, axis=0)
-    direction = basis / np.where(spacing > 0, spacing, 1.0)[None, :]
-    center = (np.asarray(label.shape, dtype=np.float64) - 1.0) / 2.0
-    axis_points = (vox_xyz - center[None, :]) * spacing[None, :] * float(target_rescale)
-    direction_points = axis_points @ direction.T
+    spacing = grid_spacing(volume, target_rescale)
+    axis_points = vox_xyz * spacing + grid_origin(volume["size_xyz"], spacing)
+    if target_space == "local":
+        direction_points = axis_points
+    elif target_space == "centered-direction":
+        direction_points = axis_points @ volume["direction"].T
+    else:
+        raise ValueError(f"Unsupported registration space: {target_space}")
     z_min = float(direction_points[:, 2].min())
     z_max = float(direction_points[:, 2].max())
     return direction_points, {
@@ -350,9 +348,10 @@ def align_template_mesh_to_label(
     z_margin_abs: float = 0.0,
     z_span_penalty_weight: float = 10.0,
     z_range_penalty_weight: float = 10.0,
+    target_space: str = "centered-direction",
 ) -> dict:
     rng = np.random.default_rng(seed)
-    dst, z_bounds = label_boundary_direction_points_with_z_bounds(label_nii, registration_labels, target_rescale)
+    dst, z_bounds = label_boundary_direction_points_with_z_bounds(label_nii, registration_labels, target_rescale, target_space)
     z_targets = _z_constraint_targets(z_bounds, z_margin_fraction, z_margin_abs) if z_constraint else None
     if dst.shape[0] > target_points:
         dst = dst[rng.choice(dst.shape[0], size=target_points, replace=False)]
@@ -421,6 +420,7 @@ def align_template_mesh_to_label(
         "aligned_mesh": str(out_msh),
         "registration_labels": [float(v) for v in registration_labels],
         "target_rescale": float(target_rescale),
+        "target_space": target_space,
         "iterations": int(iterations),
         "icp_scale": float(scale),
         "translation": trans.astype(float).tolist(),

@@ -1,0 +1,80 @@
+"""Persistent synthetic mesh and NIfTI with known ground truth; optional CUDA fit."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import meshio
+import nibabel as nib
+import numpy as np
+
+from occtetheart.geometry import load_volume, coordinate_transform, transformed_mesh, write_mesh
+
+
+def make_demo(root):
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=False)
+    # A connected 2x2x2 hexahedral lattice split into 48 tetrahedra.
+    grid = np.stack(np.meshgrid(*[np.linspace(-.065, .065, 3)] * 3, indexing="ij"), -1)
+    vertices = grid.reshape(-1, 3)
+    ids = np.arange(27).reshape(3, 3, 3)
+    cells = []
+    pattern = [[0,1,2,6], [0,2,3,6], [0,3,7,6], [0,7,4,6], [0,4,5,6], [0,5,1,6]]
+    for i,j,k in np.ndindex(2,2,2):
+        corners = ids[i + np.array([0,1,1,0,0,1,1,0]),
+                      j + np.array([0,0,1,1,0,0,1,1]),
+                      k + np.array([0,0,0,0,1,1,1,1])]
+        cells.extend(corners[np.array(pattern)])
+    cells = np.array(cells)
+    if np.any(np.linalg.det(vertices[cells[:,1:]] - vertices[cells[:,0,None]]) <= 0):
+        raise RuntimeError("Incorrect synthetic tet orientation")
+    shape = (25, 23, 21)
+    spacing = np.array([1., 1.2, 1.4])
+    # Nontrivial orientation and origin test spatial bookkeeping.
+    angle = .4
+    direction = np.array([[-np.cos(angle), -np.sin(angle), 0],
+                          [-np.sin(angle), np.cos(angle), 0], [0,0,1]])
+    affine = np.eye(4)
+    affine[:3,:3] = direction @ np.diag(spacing)
+    affine[:3,3] = [120, -33, 60]
+    stretch = np.array([1.15, .90, 1.05])
+    shift = np.array([.02, -.014, .009])
+    target = vertices * stretch + shift
+    points = (np.moveaxis(np.indices(shape), 0, -1) - (np.array(shape)-1)/2)*spacing*.01
+    labels = (np.abs((points-shift)/stretch) <= .065).all(axis=-1).astype(np.uint8)
+    label = root/"target.nii.gz"
+    image = nib.Nifti1Image(labels, affine)
+    image.header.set_xyzt_units("mm")
+    nib.save(image, label)
+    volume = load_volume(label)
+    mesh = meshio.Mesh(vertices, [("tetra", cells)])
+    write_mesh(root/"source_local.msh", mesh)
+    write_mesh(root/"source_world.msh", transformed_mesh(mesh, coordinate_transform(volume, "local", "world-mm", .01)))
+    write_mesh(root/"target_local.msh", meshio.Mesh(target, [("tetra", cells)]))
+    (root/"demo.json").write_text(json.dumps(dict(label_value=1, scale=.01, source_space="local",
+                                                  shift=shift.tolist(), stretch=stretch.tolist()), indent=2))
+    return root
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--output-root", required=True, type=Path, help="Create a new directory; no existing files overwritten")
+    p.add_argument("--fit", action="store_true", help="Run the real CUDA fitting trainer")
+    p.add_argument("--iterations", type=int, default=100)
+    p.add_argument("--mode", choices=("nvp", "vertex", "hybrid"), default="nvp")
+    a = p.parse_args()
+    root = make_demo(a.output_root.resolve())
+    print(f"[demo] {root}", flush=True)
+    if a.fit:
+        subprocess.run([sys.executable, "-m", "occtetheart", "fit",
+                        "--mesh", str(root/"source_local.msh"), "--mesh-space", "local",
+                        "--label-nifti", str(root/"target.nii.gz"), "--label-value", "1",
+                        "--iterations", str(a.iterations), "--deformation-mode", a.mode,
+                        "--rebase-every", "50", "--render-mode", "prob_union",
+                        "--adaptive-support", "--loss-roi-z-mode", "union",
+                        "--save-final-volume", "--model-path", str(root/"fit")], check=True)
+
+
+if __name__ == "__main__":
+    main()

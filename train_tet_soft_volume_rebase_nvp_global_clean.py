@@ -30,6 +30,10 @@ from utils.volume_training_helpers import (
 )
 from utils.template_registration import align_template_mesh_to_label, load_template_registration_inputs
 from utils.graphics_utils import BasicTetrahedra
+from occtetheart.geometry import (
+    SPACES, coordinate_metadata, foreground, transform_cells, coordinate_transform,
+    transformed_mesh, tetra_with_geometry, write_mesh,
+)
 from eval_tet_mesh import evaluate_tetra_mesh_quality
 
 
@@ -87,6 +91,10 @@ def parse_args():
     parser.add_argument("--checkpoint-every", type=int, default=1000, help="Iterations between checkpoints. Set <= 0 to disable.")
     parser.add_argument("--save-final-volume", action="store_true", help="Export final soft/hard occupancy volumes as NIfTI/NPY.")
     parser.add_argument("--rebase-every", type=int, default=100, help="Bake the current NVP deformation into the tetra base mesh every N iterations.")
+    parser.add_argument("--deformation-mode", choices=("vertex", "nvp", "hybrid"), default="vertex",
+                        help="Historical script default vertex; CLI fit defaults to nvp (fixed reference vertices).")
+    parser.add_argument("--mesh-space", choices=SPACES, default=None,
+                        help="Explicit frame for --mesh (not for --template-msh).")
     parser.add_argument("--mesh-is-local", action="store_true", help="Mesh axes already match the local voxel grid.")
     parser.add_argument("--flip-mesh-xy", action="store_true", help="Experiment: multiply loaded mesh x/y coordinates by -1 before training.")
     parser.add_argument(
@@ -131,6 +139,24 @@ def parse_args():
     return args, pipe.extract(args), opt.extract(args)
 
 
+def _configure_deformation(tets, mode):
+    if mode == "vertex":
+        tets.freeze_inn()
+    else:
+        tets.unfreeze_inn()
+    tets._xyz.requires_grad_(mode != "nvp")
+
+
+def _nvp_gradient_norm(tets):
+    grads = [p.grad.detach() for p in tets.inn_network.parameters() if p.grad is not None]
+    if not grads:
+        raise RuntimeError("NVP is enabled but the loss has no gradient path to its parameters")
+    norm = torch.stack([g.float().norm() for g in grads]).norm().item()
+    if not np.isfinite(norm):
+        raise FloatingPointError("Non-finite NVP gradient")
+    return norm
+
+
 def _build_reinit_args(pipe, opt) -> Namespace:
     merged = {}
     merged.update(vars(pipe))
@@ -155,26 +181,24 @@ def _apply_mesh_coordinate_flip(args, training_tetra: BasicTetrahedra) -> BasicT
     if np.allclose(signs, np.ones(3, dtype=np.float32)):
         return training_tetra
 
+    if not np.isfinite(signs).all() or np.any(signs == 0):
+        raise ValueError("Mesh coordinate multipliers must be finite and nonzero")
     vertices = np.asarray(training_tetra.vertices, dtype=np.float32) * signs[None, :]
-    if float(np.prod(np.sign(signs))) < 0.0:
-        print(
-            "[mesh-flip] warning: an odd number of axis sign flips changes tetra signed orientation; "
-            "quality/non-inversion loss may react strongly."
-        )
+    matrix = np.diag([*signs, 1.0])
     print(f"[mesh-flip] applied coordinate multiplier xyz={signs.tolist()}")
     return BasicTetrahedra(
         vertices=vertices.astype(np.float32),
-        cells=np.asarray(training_tetra.cells, dtype=np.int32),
+        cells=transform_cells(training_tetra.cells, matrix).astype(np.int32),
         colors=training_tetra.colors,
     )
 
 
-def _export_tetra_mesh_from_arrays(vertices_np: np.ndarray, cells_np: np.ndarray, output_path: Path):
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    meshio.Mesh(
-        points=np.asarray(vertices_np, dtype=np.float64),
-        cells=[("tetra", np.asarray(cells_np, dtype=np.int32))],
-    ).write(str(output_path), file_format="gmsh")
+def _export_tetra_mesh_from_arrays(vertices_np, cells_np, output_path, source_mesh=None):
+    if source_mesh is None:
+        mesh = meshio.Mesh(np.asarray(vertices_np, dtype=np.float64), [("tetra", np.asarray(cells_np, dtype=np.int32))])
+    else:
+        mesh = tetra_with_geometry(source_mesh, vertices_np, cells_np)
+    write_mesh(output_path, mesh)
 
 
 def _make_basic_tetra(vertices_np: np.ndarray, cells_np: np.ndarray, template_tetra: BasicTetrahedra) -> BasicTetrahedra:
@@ -325,6 +349,7 @@ def _export_current_tetra_mesh_with_global(
     output_path: Path,
     lod: int,
     global_transform: Optional[GlobalAnisotropicTransform],
+    source_mesh=None,
 ):
     with torch.no_grad():
         vertices = tets.get_vertices(lod)
@@ -332,7 +357,7 @@ def _export_current_tetra_mesh_with_global(
             vertices = global_transform(vertices)
         vertices_np = vertices.detach().cpu().numpy().astype(np.float64)
         cells_np = tets.get_cells(lod).detach().cpu().numpy().astype(np.int32)
-    _export_tetra_mesh_from_arrays(vertices_np, cells_np, output_path)
+    _export_tetra_mesh_from_arrays(vertices_np, cells_np, output_path, source_mesh)
 
 
 def _prepare_training_mesh(args, model_path: str) -> tuple[str, bool, Optional[dict]]:
@@ -492,6 +517,7 @@ def _bake_current_deformation_and_reset_nvp(
     output_dir: Path,
     iteration: int,
     loss_roi_z_mode: str,
+    source_mesh=None,
 ):
     lod = tets.current_lod_depth
     with torch.no_grad():
@@ -513,9 +539,10 @@ def _bake_current_deformation_and_reset_nvp(
 
     baked_vertices_np = baked_vertices.cpu().numpy().astype(np.float32)
     stage_path = output_dir / f"tetra_rebased_iter_{iteration:06d}.msh"
-    _export_tetra_mesh_from_arrays(baked_vertices_np, baked_cells, stage_path)
+    _export_tetra_mesh_from_arrays(baked_vertices_np, baked_cells, stage_path, source_mesh)
 
     tets.reset_inn(reinit_args)
+    _configure_deformation(tets, reinit_args.deformation_mode)
     tets.boundary_initial_vertices = tets.get_vertices(lod).detach().clone()
     _zero_global_transform_optimizer_state(tets.optimizer, global_transform)
     _decay_global_transform_lrs(tets.optimizer, decay=0.5)
@@ -568,6 +595,10 @@ def main():
         if not (0.0 < args.global_scale_min < 1.0 < args.global_scale_max):
             raise ValueError("Require 0 < --global-scale-min < 1 < --global-scale-max.")
 
+    if args.mesh_space and (args.template_msh or (args.mesh_is_local and args.mesh_space != "local")):
+        raise ValueError("--mesh-space is only for direct --mesh and must agree with --mesh-is-local")
+    if args.deformation_mode == "nvp":
+        opt.position_lr_init = opt.position_lr_final = 0.0
     _ensure_pipeline_compat(pipe)
     pipe.model_type = "NVP"
 
@@ -586,17 +617,18 @@ def main():
 
     volume = _load_label_volume_compat(args.label_nifti)
     label_zyx = np.asarray(volume["array"], dtype=np.float32)
-    if int(args.label_value) >= 0:
-        gt_mask_zyx = (label_zyx == float(args.label_value)).astype(np.float32)
-    else:
-        gt_mask_zyx = (label_zyx > 0.0).astype(np.float32)
+    gt_mask_zyx = foreground(label_zyx, [args.label_value]).astype(np.float32)
 
     if not gt_mask_zyx.any():
         raise ValueError(f"Empty foreground for --label-value {args.label_value} in {args.label_nifti}.")
     training_mesh_path, apply_inv_direction, registration_summary = _prepare_training_mesh(args, model_path)
     spacing_xyz = _get_scaled_spacing_xyz(volume, scale=args.target_rescale)
-    training_tetra = _build_training_tetra(training_mesh_path, volume, apply_inv_direction=apply_inv_direction)
+    mesh_space = args.mesh_space or ("centered-direction" if apply_inv_direction else "local")
+    training_tetra = _build_training_tetra(training_mesh_path, volume, mesh_space=mesh_space, scale=args.target_rescale)
     training_tetra = _apply_mesh_coordinate_flip(args, training_tetra)
+    source_mesh = meshio.read(training_mesh_path)
+    initial_mesh_path = Path(model_path) / "tetra_initial_local.msh"
+    _export_tetra_mesh_from_arrays(training_tetra.vertices, training_tetra.cells, initial_mesh_path, source_mesh)
     roi_info = _compute_training_roi(
         training_tetra,
         gt_mask_zyx,
@@ -621,10 +653,13 @@ def main():
     tets.create_from_tetra(training_tetra, spatial_lr_scale=1.0, low_scale_init=False)
     tets.setup_model(pipe)
     tets.training_setup(opt)
+    _configure_deformation(tets, args.deformation_mode)
     global_transform = _create_global_transform(args, training_tetra)
     _add_global_transform_to_optimizer(tets.optimizer, global_transform, args)
     _setup_full_boundary_surface_regularizer(tets, lod=0)
     reinit_args = _build_reinit_args(pipe, opt)
+    reinit_args.deformation_mode = args.deformation_mode
+    print(f"[deformation] mode={args.deformation_mode} reference_trainable={tets._xyz.requires_grad}")
 
     print(
         "[roi] "
@@ -737,9 +772,8 @@ def main():
     progress_bar = tqdm(range(1, total_iterations + 1), desc="Soft volume rebase training")
     training_loop_start_time = time.perf_counter()
 
+    nvp_gradient_checks = []
     for iteration in progress_bar:
-        #
-        tets.freeze_inn()
         tets.update_learning_rate(iteration)
         tets.alpha_ratio = 1.0
         train_render_args = _scheduled_train_render_args(args, iteration, total_iterations)
@@ -794,6 +828,10 @@ def main():
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Non-finite loss at iteration {iteration}. Inspect element quality and coordinates.")
         loss.backward()
+        if args.deformation_mode != "vertex" and (iteration == 1 or (iteration-1) % args.rebase_every == 0 or iteration == total_iterations):
+            norm = _nvp_gradient_norm(tets)
+            nvp_gradient_checks.append({"iteration": iteration, "norm": norm})
+            print(f"[nvp-gradient] iter={iteration} norm={norm:.6g}", flush=True)
         _sanitize_gradients(tets)
         tets.optimizer.step()
         tets.optimizer.zero_grad(set_to_none=True)
@@ -886,6 +924,7 @@ def main():
                     output_dir=rebase_dir,
                     loss_roi_z_mode=args.loss_roi_z_mode,
                     iteration=iteration,
+                    source_mesh=source_mesh,
                 )
                 roi_info = rebase_event["roi_info"]
                 gt_occ = rebase_event["gt_occ"]
@@ -912,7 +951,10 @@ def main():
                 )
 
     final_mesh_path = Path(model_path) / "tetra_final_soft_volume_rebase.msh"
-    _export_current_tetra_mesh_with_global(tets, final_mesh_path, tets.current_lod_depth, global_transform)
+    _export_current_tetra_mesh_with_global(tets, final_mesh_path, tets.current_lod_depth, global_transform, source_mesh)
+    world_mesh_path = Path(model_path) / "tetra_final_world.msh"
+    local_mesh = meshio.read(final_mesh_path)
+    write_mesh(world_mesh_path, transformed_mesh(local_mesh, coordinate_transform(volume, "local", "world-mm", args.target_rescale)))
 
     with torch.no_grad():
         final_roi_pred_pkg = _forward_soft_volume_occ(
@@ -940,7 +982,12 @@ def main():
         "input_mesh": None if args.mesh is None else os.path.abspath(args.mesh),
         "template_msh": None if args.template_msh is None else os.path.abspath(args.template_msh),
         "target_rescale": float(args.target_rescale),
-        "mesh_apply_inv_direction": bool(apply_inv_direction),
+        "mesh_apply_inv_direction": mesh_space == "centered-direction",
+        "input_mesh_space": mesh_space,
+        "output_mesh_space": "local",
+        "coordinates": coordinate_metadata(volume, args.target_rescale),
+        "deformation_mode": args.deformation_mode,
+        "nvp_gradient_checks": nvp_gradient_checks,
         "mesh_flip_xy": bool(args.flip_mesh_xy),
         "mesh_flip_signs_xyz": _mesh_coordinate_flip_signs(args).astype(np.float32).tolist(),
         "registration": registration_summary,
@@ -1020,6 +1067,8 @@ def main():
         "final_num_tetrahedra": None if last_render_stats is None else int(last_render_stats["num_tetrahedra"]),
         "final_num_active_tetrahedra": None if last_render_stats is None else int(last_render_stats["num_active_tetrahedra"]),
         "final_num_nonempty_blocks": None if last_render_stats is None else int(last_render_stats["num_nonempty_blocks"]),
+        "tetra_initial_local_path": str(initial_mesh_path),
+        "tetra_final_world_path": str(world_mesh_path),
         "tetra_final_path": str(final_mesh_path),
     }
     summary.update(cuda_memory_summary)

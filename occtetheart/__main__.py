@@ -4,6 +4,8 @@ from pathlib import Path
 import sys
 
 COMMANDS = {
+    "prepare": "occtetheart/prepare.py",
+    "demo": "occtetheart/demo.py",
     "fit": "train_tet_soft_volume_rebase_nvp_global_clean.py",
     "acdc": "batch_train_acdc_shift_corrected_global_clean.py",
     "ghd": "batch_train_acdc_testing_ghd_global_clean.py",
@@ -26,10 +28,15 @@ def main():
     if command not in COMMANDS:
         print("Usage: python -m occtetheart COMMAND [options]\n")
         for key, script in COMMANDS.items():
-            print(f"  {key:16} {script}")
+            print(f"  {key:16} {script}" + (" (default: nvp)" if key == "fit" else ""))
         return 0 if command in ("--help", "-h") else 2
+    args = sys.argv[2:]
+    if command in ("prepare", "demo"):
+        os.execv(sys.executable, [sys.executable, "-m", f"occtetheart.{command}", *args])
+    if command == "fit" and not any(x == "--deformation-mode" or x.startswith("--deformation-mode=") for x in args):
+        args = ["--deformation-mode", "nvp", *args]
     path = Path(__file__).resolve().parents[1] / COMMANDS[command]
-    os.execv(sys.executable, [sys.executable, str(path), *sys.argv[2:]])
+    os.execv(sys.executable, [sys.executable, str(path), *args])
 
 
 if __name__ == "__main__":
