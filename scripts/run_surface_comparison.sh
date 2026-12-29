@@ -25,7 +25,7 @@ if ! find "$CASE_DIR/fit" -name training_summary.json -print -quit 2>/dev/null |
   "$OCC_PY" -m occtetheart fit --mesh "$CASE_DIR/source_local.msh" --mesh-space local \
     --label-nifti "$CASE_DIR/target.nii.gz" --label-value 1 --model-path "$CASE_DIR/fit" \
     --iterations "$ITERATIONS" --rebase-every 100 --snapshot-every "$SNAPSHOT" --save-final-volume \
-    --render-mode prob_union --adaptive-support --loss-roi-z-mode full --optimize-global-transform \
+    --render-mode prob_union --adaptive-support --loss-roi-z-mode full --no-optimize-global-transform \
     --alpha 16 --alpha-mid 32 --alpha-final 100 --halfspace-bias .05 --halfspace-bias-mid .025 --halfspace-bias-final .005 \
     --sharpness-schedule phases --lambda_quality .05 --lambda-quality-mid .2 --lambda_quality_final 1 --quality-schedule phases
 fi

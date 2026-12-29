@@ -4,6 +4,7 @@ No ground-truth surface or correspondence is used for optimization.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -107,11 +108,14 @@ def main():
         winding=geom.winding_occupancy
     optim=torch.optim.AdamW(params,lr=a.lr)
     scheduler=torch.optim.lr_scheduler.StepLR(optim,step_size=100,gamma=.8)
-    records=[]; step_losses=[]; elapsed=0.0
+    records=[]; step_losses=[]; elapsed=0.0; snapshot_elapsed=0.0
+    profile_steps=max(0,int(os.environ.get("OCC_PROFILE_STEPS","0")))
     def occ(mesh,q):
         # Actual upstream approximate winding, not the locally constant exact solid angle.
         return torch.sigmoid((winding(mesh,q)-.5)*10).reshape(-1)
     def snapshot(step):
+        nonlocal snapshot_elapsed
+        start=time.perf_counter()
         with torch.no_grad():
             mesh=current()
             vv=mesh.verts_packed()
@@ -123,6 +127,7 @@ def main():
             write_obj(path,vv.cpu().numpy()/factor,ff.cpu().numpy())
             np.savez_compressed(path.with_suffix(".npz"),mask=mask)
             print(f"[{a.method}] iteration={step} geometric_dice={rec['geometric_dice']:.6f}",flush=True)
+            snapshot_elapsed+=time.perf_counter()-start
             return mask
     snapshot(0)
     gsum=target.sum()
@@ -148,10 +153,16 @@ def main():
             raise FloatingPointError(f"Missing/nonfinite gradient at step {step}")
         optim.step();scheduler.step()
         if dev.type=="cuda": torch.cuda.synchronize()
-        elapsed+=time.perf_counter()-start
+        optimizer_time=time.perf_counter()-start
+        elapsed+=optimizer_time
         step_losses.append(dict(iteration=step,soft_dice=float(1-loss_dice),l1=float(l1),surface_loss=float(smooth.detach())))
+        before_snapshot=snapshot_elapsed
         if step==1 or step%a.snapshot_every==0 or step==a.iterations:
             mask=snapshot(step)
+        if step<=profile_steps:
+            print(f"[profile:{a.method}] iter={step} optimizer={1e3*optimizer_time:.1f}ms "
+                  f"exact_eval_and_snapshot={1e3*(snapshot_elapsed-before_snapshot):.1f}ms "
+                  f"voxels={len(target)} query_batches={(len(target)+a.query_batch-1)//a.query_batch}",flush=True)
     import shutil
     shutil.copyfile(trajectory/f"iter_{a.iterations:06d}.obj",out/"final.obj")
     nii=nib.Nifti1Image(mask.astype(np.uint8),ref["affine"]);nii.header.set_xyzt_units("mm");nib.save(nii,out/"pred_mask_final.nii.gz")
@@ -159,7 +170,7 @@ def main():
     info=dict(method=a.method,backend="official-upstream-kernel",upstream_commit=subprocess.check_output(["git","-C",str(repo),"rev-parse","HEAD"],text=True).strip(),
               protocol="common full-grid Dice+0.5 L1, fixed normalization, modest surface Laplacian, no native cardiac thickness/CPD",
               label_nifti=str(label.resolve()),label_value=meta["label_value"],target_rescale=scale,
-              iterations=a.iterations,snapshot_every=a.snapshot_every,lr=a.lr,optimizer_wall_time_sec=elapsed,
+              iterations=a.iterations,snapshot_every=a.snapshot_every,lr=a.lr,optimizer_wall_time_sec=elapsed, snapshot_wall_time_sec=snapshot_elapsed,
               initial_geometric_dice=records[0]["geometric_dice"],final_geometric_dice=records[-1]["geometric_dice"],
               output_type="surface_only",num_vertices=len(v),num_faces=len(f))
     (out/"training_summary.json").write_text(json.dumps(info,indent=2))

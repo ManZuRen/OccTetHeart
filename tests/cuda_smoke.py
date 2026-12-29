@@ -54,6 +54,8 @@ def check_fit():
             item["norm"] > 0 for item in result["nvp_gradient_checks"]
         ):
             raise RuntimeError("Main fit did not backpropagate a nonzero NVP gradient")
+        if result["optimizer_groups"] != ["inn_network"] or result["reference_trainable"] or result["deformation_code_trainable"]:
+            raise RuntimeError("NVP-only optimizer invariant failed")
         if result["rebase_count"] != 1 or not np.isfinite(result["hard_dice_score"]):
             raise RuntimeError("Failed rebase or invalid final Dice")
         if not all(Path(result[key]).is_file() for key in ("tetra_final_path", "tetra_final_world_path", "tetra_initial_local_path")):

@@ -507,11 +507,11 @@ class HierarchicalTetrahedraModel:
         self.boundary_vertex_indices = torch.as_tensor(boundary_vertices_np, dtype=torch.long, device=self._xyz.device)
         self.boundary_initial_vertices = self.get_vertices(lod).detach().clone()
 
-    def compute_boundary_laplacian_loss(self, lod=0):
+    def compute_boundary_laplacian_loss(self, lod=0, vertices=None):
         if self.boundary_edge_indices.numel() == 0 or self.boundary_vertex_indices.numel() == 0:
             return torch.tensor(0.0, device=self._xyz.device)
 
-        vertices = self.get_vertices(lod)
+        vertices = self.get_vertices(lod) if vertices is None else vertices
         edges = self.boundary_edge_indices
         src = edges[:, 0]
         dst = edges[:, 1]
@@ -530,13 +530,13 @@ class HierarchicalTetrahedraModel:
         boundary_mean = neighbor_sum[boundary_ids] / boundary_degree
         return ((vertices[boundary_ids] - boundary_mean) ** 2).sum(dim=1).mean()
 
-    def compute_boundary_displacement_laplacian_loss(self, lod=0):
+    def compute_boundary_displacement_laplacian_loss(self, lod=0, vertices=None):
         if self.boundary_edge_indices.numel() == 0 or self.boundary_vertex_indices.numel() == 0:
             return torch.tensor(0.0, device=self._xyz.device)
         if self.boundary_initial_vertices.numel() == 0:
-            self.boundary_initial_vertices = self.get_vertices(lod).detach().clone()
+            self.boundary_initial_vertices = (self.get_vertices(lod) if vertices is None else vertices).detach().clone()
 
-        vertices = self.get_vertices(lod)
+        vertices = self.get_vertices(lod) if vertices is None else vertices
         initial_vertices = self.boundary_initial_vertices.to(device=vertices.device, dtype=vertices.dtype)
         displacement = vertices - initial_vertices
         edges = self.boundary_edge_indices
@@ -546,7 +546,7 @@ class HierarchicalTetrahedraModel:
         diff = displacement[src] - displacement[dst]
         return (diff**2).sum(dim=1).mean()
 
-    def compute_boundary_dihedral_preservation_loss(self, lod=0, eps=1e-8):
+    def compute_boundary_dihedral_preservation_loss(self, lod=0, eps=1e-8, vertices=None):
         if (
             self.boundary_face_indices.numel() == 0
             or not hasattr(self, "boundary_adjacent_face_pairs")
@@ -554,7 +554,7 @@ class HierarchicalTetrahedraModel:
         ):
             return torch.tensor(0.0, device=self._xyz.device)
         if self.boundary_initial_vertices.numel() == 0:
-            self.boundary_initial_vertices = self.get_vertices(lod).detach().clone()
+            self.boundary_initial_vertices = (self.get_vertices(lod) if vertices is None else vertices).detach().clone()
 
         def face_normals(face_vertices):
             normals = torch.cross(
@@ -566,7 +566,7 @@ class HierarchicalTetrahedraModel:
 
         faces = self.boundary_face_indices
         face_pairs = self.boundary_adjacent_face_pairs
-        vertices = self.get_vertices(lod)
+        vertices = self.get_vertices(lod) if vertices is None else vertices
         initial_vertices = self.boundary_initial_vertices.to(device=vertices.device, dtype=vertices.dtype)
 
         current_normals = face_normals(vertices[faces])
@@ -2534,8 +2534,8 @@ class HierarchicalTetrahedraModel:
         print(f"RMS edge ratio: {rms_edge_ratio}")
         return rms_edge_ratio
     
-    def compute_quality_loss(self, threshold=0.8):
-        vertices = self.get_vertices(0)
+    def compute_quality_loss(self, threshold=0.8, vertices=None):
+        vertices = self.get_vertices(0) if vertices is None else vertices
         tets = self.level_cells[0]
         rms_edge_ratio = compute_rms_edge_ratio(vertices, tets)
 
@@ -2543,14 +2543,14 @@ class HierarchicalTetrahedraModel:
 
 
 
-    def signed_volume_tet(self):
-        vertices = self.get_vertices(0)
+    def signed_volume_tet(self, vertices=None):
+        vertices = self.get_vertices(0) if vertices is None else vertices
         tets = self.level_cells[0]
 
         return  compute_tetrahedron_signed_volume(vertices, tets)
     
-    def signed_volume_tet_loss(self):
-        return torch.relu(-self.signed_volume_tet()).mean()
+    def signed_volume_tet_loss(self, vertices=None):
+        return torch.relu(-self.signed_volume_tet(vertices=vertices)).mean()
     
 
     def get_lod_cell_data(self):

@@ -78,8 +78,8 @@ def main():
     p.add_argument("--lambda-quality-mid",type=float,default=.2)
     p.add_argument("--quality-threshold",type=float,default=.8)
     p.add_argument("--quality-ramp-start",type=float,default=.25)
-    p.add_argument("--global-transform",action=argparse.BooleanOptionalAction,default=True,
-                   help="Enable the trainable global transform (default on); --no-global-transform for ablation.")
+    p.add_argument("--global-transform",action=argparse.BooleanOptionalAction,default=False,
+                   help="Enable the optional trainable global transform (default off; pure NVP).")
     a = p.parse_args()
     root = make_demo(a.output_root.resolve(),a.case)
     print(f"[demo] {root}", flush=True)

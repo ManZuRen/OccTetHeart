@@ -62,6 +62,76 @@ class Geometry(unittest.TestCase):
         torch.testing.assert_close(restored, x, rtol=0, atol=1e-10)
         torch.testing.assert_close(torch.autograd.grad(restored.sum(), x)[0], torch.ones_like(x))
 
+    def test_shared_deformed_vertices_gradient(self):
+        # Use the same real NVP and losses, comparing six independent forwards
+        # against a single shared graph. A non-identity network is important.
+        torch.manual_seed(17)
+        model = HierarchicalTetrahedraModel.__new__(HierarchicalTetrahedraModel)
+        model._xyz = torch.tensor([[0.,0.,0.],[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],dtype=torch.double)
+        model.level_cells = [torch.tensor([[0,1,2,3]])]
+        model.current_lod_depth = 0
+        model.freeze = False
+        model.level_parent_vertex_indices = []
+        model.get_barycoords = lambda _: []
+        model.inn_network = NVPSimplified(3,4,8,6,device="cpu").double()
+        model.deformation_code = torch.randn(4,dtype=torch.double,requires_grad=True)
+        with torch.no_grad():
+            for layer in model.inn_network.layers1:
+                layer.map_st[0].mlp[-1].weight.normal_(std=.1)
+        model.boundary_edge_indices = torch.tensor([[0,1],[0,2],[0,3],[1,2],[1,3],[2,3]])
+        model.boundary_vertex_indices = torch.arange(4)
+        model.boundary_face_indices = torch.tensor([[0,2,1],[0,1,3],[0,3,2],[1,2,3]])
+        model.boundary_adjacent_face_pairs = torch.tensor([[0,1],[0,2],[0,3],[1,2],[1,3],[2,3]])
+        model.boundary_initial_vertices = model._xyz.clone()
+        params = [model.deformation_code,*model.inn_network.parameters()]
+        def loss(shared):
+            v=model.get_vertices(0) if shared else None
+            occ=render(v if shared else model.get_vertices(0),model.level_cells[0],
+                       (5,5,5),(.25,)*3,block_size=3,adaptive_support=True)["render"].mean()
+            return (occ + model.compute_quality_loss(vertices=v)
+                    + model.signed_volume_tet_loss(vertices=v)
+                    + model.compute_boundary_laplacian_loss(vertices=v)
+                    + model.compute_boundary_displacement_laplacian_loss(vertices=v)
+                    + model.compute_boundary_dihedral_preservation_loss(vertices=v))
+        old,new=loss(False),loss(True)
+        g0=torch.autograd.grad(old,params,allow_unused=True)
+        g1=torch.autograd.grad(new,params,allow_unused=True)
+        torch.testing.assert_close(old,new)
+        for a,b in zip(g0,g1):
+            if a is None:
+                self.assertIsNone(b)
+            else:
+                torch.testing.assert_close(a,b,rtol=1e-7,atol=1e-9)
+
+    def test_nvp_only_optimizer(self):
+        from train_tet_soft_volume_rebase_nvp_global_clean import _configure_deformation
+        model=HierarchicalTetrahedraModel.__new__(HierarchicalTetrahedraModel)
+        model._xyz=torch.nn.Parameter(torch.ones(2,3))
+        model.deformation_code=torch.nn.Parameter(torch.ones(4))
+        model.inn_network=torch.nn.Linear(3,3)
+        weights=torch.nn.Parameter(torch.ones(2))
+        model.optimizer=torch.optim.Adam([
+            dict(params=[model._xyz],name="_xyz"),
+            dict(params=[model.deformation_code],name="deformation_code"),
+            dict(params=[weights],name="weights"),
+            dict(params=list(model.inn_network.parameters()),name="inn_network"),
+        ])
+        def assert_nvp_only():
+            self.assertEqual([g["name"] for g in model.optimizer.param_groups],["inn_network"])
+            self.assertFalse(model._xyz.requires_grad)
+            self.assertFalse(model.deformation_code.requires_grad)
+            self.assertTrue(all(p.requires_grad for p in model.inn_network.parameters()))
+        _configure_deformation(model,"nvp")
+        assert_nvp_only()
+        self.assertFalse(weights.requires_grad)
+        xyz=model._xyz.detach().clone()
+        model.inn_network(model._xyz).sum().backward()
+        model.optimizer.step()
+        torch.testing.assert_close(model._xyz,xyz)
+        model.reset_inn(SimpleNamespace(embedding_dim=4))
+        _configure_deformation(model,"nvp")
+        assert_nvp_only()
+
     def test_rebase_adam(self):
         model = HierarchicalTetrahedraModel.__new__(HierarchicalTetrahedraModel)
         model._xyz = torch.nn.Parameter(torch.ones(2, 3))

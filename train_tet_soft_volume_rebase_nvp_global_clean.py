@@ -11,7 +11,7 @@ import torch
 from tqdm import tqdm
 
 from arguments import OptimizationParams, PipelineParams
-from gaussian_renderer.tetra_soft_occ_grid import render_htet_soft_occ_volume_torch, render_occ_volume_from_tetrahedra
+from gaussian_renderer.tetra_soft_occ_grid import render_occ_volume_from_tetrahedra
 from scene import HierarchicalTetrahedraModel
 from utils.volume_training_helpers import (
     TENSORBOARD_FOUND,
@@ -113,7 +113,7 @@ def parse_args():
         metavar=("SX", "SY", "SZ"),
         help="Experiment: multiply loaded mesh coordinates by these xyz signs/scales before training, e.g. -1 -1 1.",
     )
-    parser.add_argument("--optimize-global-transform", dest="optimize_global_transform", action="store_true", default=True)
+    parser.add_argument("--optimize-global-transform", dest="optimize_global_transform", action="store_true", default=None)
     parser.add_argument("--no-optimize-global-transform", dest="optimize_global_transform", action="store_false")
     parser.add_argument("--global-translation-lr", type=float, default=1e-3)
     parser.add_argument("--global-rotation-lr", type=float, default=1e-4)
@@ -144,6 +144,9 @@ def parse_args():
     pipe = PipelineParams(parser)
     opt = OptimizationParams(parser)
     args = parser.parse_args()
+    if args.optimize_global_transform is None:
+        # Historical vertex/hybrid behavior remains available; pure NVP defaults to no global optimization.
+        args.optimize_global_transform = args.deformation_mode != "nvp"
     return args, pipe.extract(args), opt.extract(args)
 
 
@@ -153,6 +156,24 @@ def _configure_deformation(tets, mode):
     else:
         tets.unfreeze_inn()
     tets._xyz.requires_grad_(mode != "nvp")
+    if mode == "nvp":
+        # Freeze and exclude every non-network group (including deformation_code).
+        # Explicitly enabled global transform groups are kept for the optional ablation.
+        optimizer = tets.optimizer
+        kept = []
+        for group in optimizer.param_groups:
+            name = group.get("name", "")
+            if name == "inn_network" or name.startswith("global_"):
+                kept.append(group)
+            else:
+                for param in group["params"]:
+                    param.requires_grad_(False)
+                    param.grad = None
+                    optimizer.state.pop(param, None)
+        optimizer.param_groups[:] = kept
+        assert any(g.get("name") == "inn_network" for g in kept)
+        assert not tets._xyz.requires_grad
+        assert not tets.deformation_code.requires_grad
 
 
 def _nvp_gradient_norm(tets):
@@ -416,38 +437,19 @@ def _prepare_training_mesh(args, model_path: str) -> tuple[str, bool, Optional[d
     return str(out_msh), not args.mesh_is_local, summary
 
 
-def _forward_soft_volume_occ(args, tets, volume_shape_zyx, spacing_xyz, grid_origin_xyz, global_transform=None):
+def _forward_soft_volume_occ(args, tets, volume_shape_zyx, spacing_xyz, grid_origin_xyz, global_transform=None, vertices=None):
+    lod = tets.current_lod_depth
+    if vertices is None:
+        vertices = tets.get_vertices(lod)
     if global_transform is not None:
-        lod = tets.current_lod_depth
-        vertices = global_transform(tets.get_vertices(lod))
-        cells = tets.get_cells(lod)
-        opacities = tets.get_opacities(lod)
-        return render_occ_volume_from_tetrahedra(
-            vertices=vertices,
-            cells=cells,
-            volume_shape_zyx=volume_shape_zyx,
-            voxel_spacing_xyz=np.asarray(spacing_xyz, dtype=np.float32),
-            grid_origin_xyz=np.asarray(grid_origin_xyz, dtype=np.float32),
-            opacities=opacities,
-            alpha=args.alpha,
-            halfspace_bias=args.halfspace_bias,
-            mode=args.render_mode,
-            multiply_opacity=args.multiply_opacity,
-            block_size=tuple(args.block_size),
-            tetra_chunk_size=args.tetra_chunk_size,
-            boundary_thresh=args.boundary_thresh,
-            soft_boundary_width=args.soft_boundary_width,
-            adaptive_support=args.adaptive_support,
-            global_gate_thresh=args.global_gate_thresh,
-            global_gate_steepness=args.global_gate_steepness,
-        )
-
-    return render_htet_soft_occ_volume_torch(
-        tets,
+        vertices = global_transform(vertices)
+    return render_occ_volume_from_tetrahedra(
+        vertices=vertices,
+        cells=tets.get_cells(lod),
+        opacities=tets.get_opacities(lod),
         volume_shape_zyx=volume_shape_zyx,
         voxel_spacing_xyz=np.asarray(spacing_xyz, dtype=np.float32),
         grid_origin_xyz=np.asarray(grid_origin_xyz, dtype=np.float32),
-        lod=tets.current_lod_depth,
         alpha=args.alpha,
         halfspace_bias=args.halfspace_bias,
         mode=args.render_mode,
@@ -702,7 +704,9 @@ def main():
     _setup_full_boundary_surface_regularizer(tets, lod=0)
     reinit_args = _build_reinit_args(pipe, opt)
     reinit_args.deformation_mode = args.deformation_mode
-    print(f"[deformation] mode={args.deformation_mode} reference_trainable={tets._xyz.requires_grad}")
+    print(f"[deformation] mode={args.deformation_mode} reference_trainable={tets._xyz.requires_grad} "
+          f"code_trainable={tets.deformation_code.requires_grad} "
+          f"optimizer_groups={[g.get('name') for g in tets.optimizer.param_groups]}",flush=True)
 
     print(
         "[roi] "
@@ -822,7 +826,20 @@ def main():
     if args.snapshot_every>0:
         snapshot_dir.mkdir(exist_ok=True)
         _export_current_tetra_mesh_with_global(tets,snapshot_dir/"iter_000000.msh",tets.current_lod_depth,global_transform,source_mesh)
+    profile_steps = max(0, int(os.environ.get("OCC_PROFILE_STEPS", "0")))
     for iteration in progress_bar:
+        profile_this = iteration <= profile_steps
+        phase_times = {}
+        if profile_this:
+            torch.cuda.synchronize()
+        phase_start = time.perf_counter()
+        def profile_mark(name):
+            nonlocal phase_start
+            if profile_this:
+                torch.cuda.synchronize()
+                now = time.perf_counter()
+                phase_times[name] = (now - phase_start) * 1000
+                phase_start = now
         tets.update_learning_rate(iteration)
         tets.alpha_ratio = 1.0
         train_render_args = _scheduled_train_render_args(args, iteration, total_iterations)
@@ -830,6 +847,11 @@ def main():
         if iteration % 1000 == 0:
             tets.oneupSHdegree()
 
+        # The loss terms must share the same differentiable pre-step geometry.
+        # Do not cache across optimizer.step/rebase or detach this tensor.
+        render_vertices = tets.get_vertices(tets.current_lod_depth)
+        root_vertices = render_vertices if tets.current_lod_depth == 0 else tets.get_vertices(0)
+        profile_mark("deform")
         pred_pkg = _forward_soft_volume_occ(
             train_render_args,
             tets,
@@ -837,27 +859,29 @@ def main():
             spacing_xyz,
             roi_info["roi_origin_xyz"],
             global_transform=global_transform,
+            vertices=render_vertices,
         )
         if pred_pkg["stats"]["num_active_tetrahedra"] == 0:
             raise RuntimeError("No tetrahedra in the training ROI. Check alignment, units and mesh coordinates.")
         pred_occ = pred_pkg["render"]
         dice_loss, l1_loss, occ_loss = _compute_occ_losses(pred_occ, gt_occ, args)
 
+        profile_mark("occupancy")
         reg_loss = torch.tensor(0.0, device="cuda")
         if opt.lambda_relu_tet > 0.0:
-            reg_loss = reg_loss + opt.lambda_relu_tet * tets.signed_volume_tet_loss()
+            reg_loss = reg_loss + opt.lambda_relu_tet * tets.signed_volume_tet_loss(vertices=root_vertices)
 
         quality_weight = _scheduled_quality_weight(args,opt,iteration,total_iterations)
         if quality_weight > 0.0:
-            quality_loss = quality_weight * tets.compute_quality_loss(threshold=opt.quality_threshold)
+            quality_loss = quality_weight * tets.compute_quality_loss(threshold=opt.quality_threshold, vertices=root_vertices)
         else:
             quality_loss = torch.tensor(0.0, device="cuda")
 
         surface_smooth_weight = float(opt.lambda_surface_smooth) * (1.0 + 5.0*float(iteration) / float(total_iterations))
         if surface_smooth_weight > 0.0:
-            surface_disp_lap_loss = tets.compute_boundary_displacement_laplacian_loss(lod=0)
-            surface_coord_lap_loss = tets.compute_boundary_laplacian_loss(lod=0)
-            surface_dihedral_loss = tets.compute_boundary_dihedral_preservation_loss(lod=0)
+            surface_disp_lap_loss = tets.compute_boundary_displacement_laplacian_loss(lod=0, vertices=root_vertices)
+            surface_coord_lap_loss = tets.compute_boundary_laplacian_loss(lod=0, vertices=root_vertices)
+            surface_dihedral_loss = tets.compute_boundary_dihedral_preservation_loss(lod=0, vertices=root_vertices)
             surface_smooth_loss = surface_smooth_weight * (
                 surface_disp_lap_loss
                 + 0.1 * surface_coord_lap_loss
@@ -874,6 +898,7 @@ def main():
         loss = occ_loss + reg_loss + quality_loss + surface_smooth_loss + global_reg_loss
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Non-finite loss at iteration {iteration}. Inspect element quality and coordinates.")
+        profile_mark("regularizers")
         loss.backward()
         if args.deformation_mode != "vertex" and (iteration == 1 or (iteration-1) % args.rebase_every == 0 or iteration == total_iterations):
             norm = _nvp_gradient_norm(tets)
@@ -883,9 +908,11 @@ def main():
         tets.optimizer.step()
         tets.optimizer.zero_grad(set_to_none=True)
 
+        profile_mark("backward_adam")
         if args.snapshot_every>0 and (iteration==1 or iteration%args.snapshot_every==0 or iteration==total_iterations):
             _export_current_tetra_mesh_with_global(tets,snapshot_dir/f"iter_{iteration:06d}.msh",tets.current_lod_depth,global_transform,source_mesh)
 
+        profile_mark("mesh_snapshot")
         with torch.no_grad():
             soft_dice_score = 1.0 - float(dice_loss.item())
             ema_loss = 0.4 * float(loss.item()) + 0.6 * ema_loss
@@ -1003,6 +1030,10 @@ def main():
                     f"roi_shape_zyx={tuple(int(v) for v in roi_info['roi_shape_zyx'])} "
                     f"valid_z={roi_info['loss_roi_valid_z_start']}:{roi_info['loss_roi_valid_z_end']}"
                 )
+        profile_mark("logging_rebase")
+        if profile_this:
+            print(f"[profile] iter={iteration} " + " ".join(f"{k}={v:.1f}ms" for k,v in phase_times.items())
+                  + f" blocks={pred_pkg['stats']['num_nonempty_blocks']} pairs={pred_pkg['stats']['num_block_assignments']}", flush=True)
 
     final_mesh_path = Path(model_path) / "tetra_final_soft_volume_rebase.msh"
     _export_current_tetra_mesh_with_global(tets, final_mesh_path, tets.current_lod_depth, global_transform, source_mesh)
@@ -1041,6 +1072,9 @@ def main():
         "output_mesh_space": "local",
         "coordinates": coordinate_metadata(volume, args.target_rescale),
         "deformation_mode": args.deformation_mode,
+        "reference_trainable": bool(tets._xyz.requires_grad),
+        "deformation_code_trainable": bool(tets.deformation_code.requires_grad),
+        "optimizer_groups": [g.get("name") for g in tets.optimizer.param_groups],
         "nvp_gradient_checks": nvp_gradient_checks,
         "mesh_flip_xy": bool(args.flip_mesh_xy),
         "mesh_flip_signs_xyz": _mesh_coordinate_flip_signs(args).astype(np.float32).tolist(),

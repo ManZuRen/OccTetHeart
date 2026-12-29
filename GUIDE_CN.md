@@ -84,7 +84,7 @@ python -m occtetheart dice --mesh "$RUN/tetra_final_world.msh" --mesh-space worl
 
 | 参数/输出 | 作用 |
 |---|---|
-| deformation-mode nvp（新 fit 默认） | 固定参考顶点，优化共享 NVP + 全局变换；记录 NVP 梯度 |
+| deformation-mode nvp（新 fit 默认） | 固定参考顶点、形变编码及其他非 NVP 参数，仅优化 NVP 网络；全局变换默认关闭，显式 --optimize-global-transform 可独立开启；记录 NVP 梯度 |
 | vertex / hybrid | 关闭 NVP、直接优化点 / 同时优化点和 NVP；旧脚本的默认保持 vertex |
 | alpha / alpha-final, halfspace-bias / halfspace-bias-final | 占据过渡和偏置调度，可通过 sharpness-start-fraction 指定初始保持比例 |
 | render-mode、block-size Z Y X、tetra-chunk-size | 聚合、分块、显存控制；adaptive-support 以单元阈值扩充候选范围，非精确截断 |
@@ -153,7 +153,7 @@ python -m occtetheart demo --case tube --output-root "$ROOT/outputs/tube_schedul
 
 `--mode vertex` 为旧代码实际优化模式的对照；其余条件保持一致。通用 fit 使用 `--lambda_quality` / `--lambda_quality_final`、`--quality-schedule linear`、`--quality-ramp-start 0.25`、`--sharpness-start-fraction 0` 显式开启调度。未指定新参数的历史调用继续使用原阶跃质量权重与前半固定的占据调度。权重及损失均记入 loss_history.jsonl。
 
-管状 demo 现默认 `--global-transform --loss-roi-z-mode full --snapshot-every 1`：全 NIfTI 体素域参与 Dice/L1 监督，Rebase 时不裁剪；仍启用空间分块。NIfTI 视野外没有采样点，因此不声称能对视野外网格提供直接占据惩罚；真实稀疏标注不要默认把未标注区域当背景。每次迭代保存真实网格，视频显示固定全轨迹视角、几何 Dice、FP/FN、预测/GT 体素数比、四面体绝对体积和相对初始比以及负体积单元数，方便发现膨胀、坍缩和突然拟合。默认 12 FPS，`--video-fps 6` 可减慢播放。全体积的 L1 平均分母随域增大而改变；独立 FP/FN 权重未改动。
+管状 demo 现默认 `--no-global-transform --loss-roi-z-mode full --snapshot-every 1`：全 NIfTI 体素域参与 Dice/L1 监督，Rebase 时不裁剪；仍启用空间分块。NIfTI 视野外没有采样点，因此不声称能对视野外网格提供直接占据惩罚；真实稀疏标注不要默认把未标注区域当背景。每次迭代保存真实网格，视频显示固定全轨迹视角、几何 Dice、FP/FN、预测/GT 体素数比、四面体绝对体积和相对初始比以及负体积单元数，方便发现膨胀、坍缩和突然拟合。默认 12 FPS，`--video-fps 6` 可减慢播放。全体积的 L1 平均分母随域增大而改变；独立 FP/FN 权重未改动。
 
 ### 三阶段拟合与 Rebase 连续性
 
@@ -185,3 +185,5 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/run_surface_comparison.sh
 脚本将原仓库独立克隆到 $ROOT/third_party，复用当前 Python/PyTorch2.5.1/CUDA12.4，并约束所有已安装包版本；仅补装缺少的依赖。PyTorch3D v0.7.9（33824be）从源码编译，torch-scatter 固定 2.1.2+pt25cu124 官方 wheel；OCC_INSECURE_SSL=1 仅在本次脚本内对指定 pip 源与公开 GitHub clone/fetch 放行证书校验，不修改全局 SSL 配置（存在下载被篡改风险）；不使用原项目过期的 CUDA11.8 二进制。安装脚本运行依赖导入和 CUDA 梯度检查。该组合需服务器实际验证，若新版 PyTorch3D 与现有 Torch 不兼容，脚本会报错而不是降级主环境。使用原作者实际拟合采用的近似绕数（非精确实心角；后者在闭合网格上梯度趋零）。DOPH 使用官方 winding_occupancy + 直接表面顶点/全局变换，GHDHeart 使用官方 GHDmesh、混合图拉普拉斯特征基（36）与 Winding_Occupancy、全局变换。两者使用适配器将正负 NIfTI 全网格体素作为监督、统一 Dice+0.5 L1 和轻微表面 Laplacian；使用全局 Dice 精确分块梯度，不沿用 GHD 原病例 CPD、抽样和心肌厚度约束。属于原始核心的控制变量对照，不是逐项复现官方完整心脏实验。两者输出表面，不输出体网格或内部单元质量。
 
 默认创建同一个 tube 案例，并依次运行 OccTetHeart / DOPH / GHDHeart，各自保存轨迹视频、结果、硬 Dice、FP/FN。comparison.json 汇总，若 ffmpeg 可用再生成横向 comparison.mp4。可通过 ITERATIONS、SNAPSHOT_EVERY、OCC_PY、SURFACE_PY 配置。指定 CASE_DIR 可重用已有案例和已完成的 OccTetHeart 实验（核对其参数）；默认新建案例保证新三阶段配置。独立几何评估中表面使用实心角绕数，体网格使用单元并集；同一正常封闭模板下初始结果完全相同（0.7841548）。对于翻转/自交后的网格两种几何语义可能不同。时间含义：表面 optimizer_wall_time_sec 不含轨迹评估，OccTetHeart training_loop_wall_time_sec 包含网格保存与 rebase，不能直接当成严格同口径速度排名。官方运行依赖 CUDA 及 PyTorch3D，当前 CPU 环境仅测试阶段调度、Rebase 变换连续性、表面精确评估与视频输入输出，未跑完整官方训练。
+
+速度排查：`OCC_PROFILE_STEPS=5 CUDA_VISIBLE_DEVICES=0 bash scripts/run_surface_comparison.sh` 记录首五轮 deform / occupancy / regularizers / backward_adam / mesh_snapshot / logging_rebase 耗时（同步 GPU 会有额外开销），以及表面对照优化与精确几何评估/快照的分离时间。训练内所有几何 loss 复用同一 NVP 前向图，录像依然保留独立的真实更新后网格。默认 NVP 仅网络参数进入 Adam（XYZ 只在 rebase 时写回，不受梯度优化）；如果需要全局变换单独消融，显式开启。
