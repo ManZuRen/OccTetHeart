@@ -93,6 +93,11 @@ def parse_args():
     parser.add_argument("--lambda-volume-dice", type=float, default=1.0, help="Weight of the 3D Dice loss.")
     parser.add_argument("--lambda-volume-l1", type=float, default=0.5, help="Weight of the L1 loss on the rendered occupancy volume.")
     parser.add_argument("--projection-weight", type=float, default=0.)
+    parser.add_argument("--projection-kind", choices=("surface","occupancy-profile"), default="surface")
+    parser.add_argument("--profile-radius", type=float, default=5.)
+    parser.add_argument("--profile-samples", type=int, default=21)
+    parser.add_argument("--profile-near", type=float, default=1.)
+    parser.add_argument("--profile-far", type=float, default=3.)
     parser.add_argument("--projection-only-steps", type=int, default=0)
     parser.add_argument("--projection-until", type=int, default=0)
     parser.add_argument("--projection-vertex-steps", type=int, default=0,
@@ -721,6 +726,12 @@ def main():
         and args.projection_until > 0
     ):
         raise ValueError("Expected 0 <= projection-only-steps <= projection-until <= iterations.")
+    if args.projection_weight > 0 and args.projection_kind == "occupancy-profile":
+        if args.projection_only_steps or args.loss_roi_z_mode != "full":
+            raise ValueError("Occupancy-profile projection requires simultaneous occupancy and full ROI")
+        if not (0<=args.profile_near<args.profile_far<=args.profile_radius
+                and args.profile_samples>=3 and args.profile_samples%2==1):
+            raise ValueError("Invalid occupancy-profile configuration")
     rebase_dir = Path(model_path) / "rebased_meshes"
     rebase_dir.mkdir(parents=True, exist_ok=True)
 
@@ -776,16 +787,26 @@ def main():
         assert tets._xyz.requires_grad and not tets.deformation_code.requires_grad
     global_transform = _create_global_transform(args, training_tetra)
     _add_global_transform_to_optimizer(tets.optimizer, global_transform, args)
-    if opt.lambda_surface_smooth > 0 or args.projection_weight > 0:
+    if opt.lambda_surface_smooth > 0 or (args.projection_weight > 0 and args.projection_kind == "surface"):
         _setup_full_boundary_surface_regularizer(tets, lod=0)
     projector = None
     if args.projection_weight > 0:
-        from occtetheart.surface_projection import SurfaceProjector
-        projector = SurfaceProjector.from_mask(gt_mask_zyx, volume, args.target_rescale, spacing_xyz)
-        print(f"[projection] source_faces={len(tets.boundary_face_indices)} "
-              f"target_faces={len(projector.tri)} weight={args.projection_weight:g} "
-              f"projection_only=1:{args.projection_only_steps} "
-              f"projection_until={args.projection_until}", flush=True)
+        if args.projection_kind == "surface":
+            from occtetheart.surface_projection import SurfaceProjector
+            projector = SurfaceProjector.from_mask(gt_mask_zyx, volume, args.target_rescale, spacing_xyz)
+            print(f"[projection] source_faces={len(tets.boundary_face_indices)} "
+                  f"target_faces={len(projector.tri)} weight={args.projection_weight:g} "
+                  f"projection_only=1:{args.projection_only_steps} "
+                  f"projection_until={args.projection_until}", flush=True)
+        else:
+            from occtetheart.occupancy_projection import OccupancyProjector, oriented_boundary_faces
+            faces = oriented_boundary_faces(tets._xyz.detach().cpu().numpy(),
+                                            tets.get_cells(0).detach().cpu().numpy())
+            face_tensor = torch.as_tensor(faces,device=tets._xyz.device,dtype=torch.long)
+            projector = OccupancyProjector(face_tensor,args.profile_radius,args.profile_samples,
+                                           args.profile_near,args.profile_far)
+            print(f"[occupancy-profile] source_faces={len(faces)} samples={len(faces)*args.profile_samples} "
+                  f"radius={args.profile_radius} near={args.profile_near} far={args.profile_far}",flush=True)
     reinit_args = _build_reinit_args(pipe, opt)
     reinit_args.deformation_mode = args.deformation_mode
     print(f"[deformation] mode={active_deformation_mode} reference_trainable={tets._xyz.requires_grad} "
@@ -993,9 +1014,14 @@ def main():
             dice_loss = l1_loss = occ_loss = zero
         profile_mark("dice_l1")
         projection_raw = zero
+        projection_stats = {}
         if projection_active:
             projection_vertices = global_transform(root_vertices) if global_transform is not None else root_vertices
-            projection_raw = projector.loss(projection_vertices, tets.boundary_face_indices)
+            if args.projection_kind == "occupancy-profile":
+                projection_raw, projection_stats = projector.loss(
+                    projection_vertices,pred_occ,gt_occ,voxel_spacing,roi_origin)
+            else:
+                projection_raw = projector.loss(projection_vertices, tets.boundary_face_indices)
         projection_loss = args.projection_weight * projection_raw
         profile_mark("projection")
         quality_weight = _scheduled_quality_weight(args, opt, iteration, total_iterations)
@@ -1050,6 +1076,7 @@ def main():
                            surface_disp_lap_loss=surface_disp_lap_loss, surface_coord_lap_loss=surface_coord_lap_loss,
                            surface_dihedral_loss=surface_dihedral_loss, reg_loss=reg_loss, global_reg_loss=global_reg_loss,
                            projection_loss=projection_loss, projection_raw_loss=projection_raw)
+            metrics.update(projection_stats)
             values = dict(zip(metrics, torch.stack([v.reshape(()) for v in metrics.values()]).tolist()))
             soft_dice_score = 1.0 - values["dice_loss"] if occupancy_active else None
             if not occupancy_active:
@@ -1246,6 +1273,11 @@ def main():
         "label_value": int(args.label_value),
         "iterations": total_iterations,
         "projection_weight": args.projection_weight,
+        "projection_kind": args.projection_kind,
+        "profile_radius": args.profile_radius,
+        "profile_samples": args.profile_samples,
+        "profile_near": args.profile_near,
+        "profile_far": args.profile_far,
         "projection_only_steps": args.projection_only_steps,
         "projection_until": args.projection_until,
         "projection_vertex_steps": args.projection_vertex_steps,

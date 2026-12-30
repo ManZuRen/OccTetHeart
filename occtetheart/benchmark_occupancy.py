@@ -15,11 +15,12 @@ from occtetheart.synthetic import BENCHMARK_CASES
 from occtetheart.surface_projection import phase_flags
 
 METHODS = ("vvf", "projection", "projection_occ", "occupancy")
+ALL_METHODS = (*METHODS, "profile_occ")
 
 
-def fit_command(case, out, meta, method, seed, lr, weight, snapshot):
+def fit_command(case, out, meta, method, seed, lr, weight, snapshot, iterations=300):
     base = next(arm for arm in ARMS if arm[0] == "batch16k")
-    cmd = command(case, out, 300, seed, (method, *base[1:]))
+    cmd = command(case, out, iterations, seed, (method, *base[1:]))
     for flag,value in (("--label-value", meta["label_value"]),("--target-rescale",meta["scale"]),
                        ("--snapshot-every",snapshot)):
         cmd[cmd.index(flag)+1] = str(value)
@@ -27,8 +28,10 @@ def fit_command(case, out, meta, method, seed, lr, weight, snapshot):
     if method != "occupancy":
         # Identical projection weight for projection-only and joint.
         cmd += ["--projection-weight",str(weight),
-                "--projection-only-steps","300" if method=="projection" else "0",
-                "--projection-until","300"]
+                "--projection-only-steps",str(iterations) if method=="projection" else "0",
+                "--projection-until",str(iterations)]
+    if method=="profile_occ":
+        cmd += ["--projection-kind","occupancy-profile"]
     return cmd
 
 
@@ -41,20 +44,21 @@ def write_csv(path, rows):
         w.writerows(rows)
 
 
-def validate_fit(run, method, weight, lr):
+def validate_fit(run, method, weight, lr, iterations=300):
     s=json.loads((run/"training_summary.json").read_text())
-    if (s["iterations"]!=300 or s["rebase_count"]!=2 or s["optimize_global_transform"]
+    if (s["iterations"]!=iterations or s["rebase_count"]!=(iterations-1)//100 or s["optimize_global_transform"]
         or set(s["optimizer_groups"])!={"inn_network"} or s["reference_trainable"]
         or s["deformation_code_trainable"] or not math.isclose(s["inn_lr_init"],lr)
-        or s["loss_roi_z_mode"]!="full"):
+        or s["loss_roi_z_mode"]!="full"
+        or s.get("projection_kind","surface")!=("occupancy-profile" if method=="profile_occ" else "surface")):
         raise RuntimeError(f"Unexpected training configuration: {run}")
     hist=[json.loads(x) for x in (run/"loss_history.jsonl").read_text().splitlines()][1:]
-    if len(hist)!=300:
+    if len(hist)!=iterations:
         raise RuntimeError(f"Incomplete training: {run}")
     for i,r in enumerate(hist,1):
-        proj,occ=phase_flags(i,300 if method=="projection" else 0,300,
+        proj,occ=phase_flags(i,iterations if method=="projection" else 0,iterations,
                              0 if method=="occupancy" else weight)
-        q=(.05,.2,1.)[(i-1)//100]
+        q=(.05,.2,1.)[int(i>round(iterations/3))+int(i>round(2*iterations/3))]
         if (r["iteration"]!=i or r["projection_active"]!=proj or r["occupancy_active"]!=occ
             or r["optimizer_groups"]!=["inn_network"] or not math.isclose(r["quality_weight"],q)
             or (not occ and (r["pair_voxels"]!=0 or r["soft_dice_score"] is not None))):
@@ -69,6 +73,8 @@ def main():
     p.add_argument("--case-dir",type=Path,action="append",default=[],
                    help="Add an existing case containing source_local.msh, target.nii.gz, demo.json. Repeat for multiple.")
     p.add_argument("--out",type=Path)
+    p.add_argument("--methods",nargs="+",choices=ALL_METHODS,default=METHODS)
+    p.add_argument("--iterations",type=int,default=300)
     p.add_argument("--inn-lr",type=float,default=.001)
     p.add_argument("--projection-weight",type=float,default=.1)
     p.add_argument("--seed",type=int,default=42)
@@ -78,7 +84,7 @@ def main():
     p.add_argument("--visualize",action="store_true")
     a=p.parse_args()
     if (not all(math.isfinite(x) and x>0 for x in (a.inn_lr,a.projection_weight))
-        or a.snapshot_every<0 or a.threads<1):
+        or a.snapshot_every<0 or a.threads<1 or a.iterations<3):
         p.error("Invalid weights, snapshot interval or thread count")
     from occtetheart.demo import make_demo
     from occtetheart.geometry import load_volume,foreground
@@ -94,7 +100,7 @@ def main():
         if folder.name in cases:
             p.error(f"Duplicate case name: {folder.name}")
         cases[folder.name]=folder
-    (out/"protocol.json").write_text(json.dumps(dict(methods=METHODS, nvp_steps=300,
+    (out/"protocol.json").write_text(json.dumps(dict(methods=a.methods, nvp_steps=a.iterations,
         vvf_outer_iteration_cap=100, projection_weight=a.projection_weight, inn_lr=a.inn_lr,
         quality_weights=[.05,.2,1.], seed=a.seed, rebase_every=100,
         dice="full-volume voxel-center winding threshold .5, no smoothing",
@@ -122,7 +128,8 @@ def main():
         def metrics(path):
             mesh=checked_mesh(path,original)
             return evaluate(mesh.points,tets_of(mesh),ref,scale,gt,a.eval_device)
-        def row(method,iteration,result,run=None,optimizer_sec=None,process_sec=None,soft=None):
+        def row(method,iteration,result,run=None,optimizer_sec=None,process_sec=None,soft=None,profile=None):
+            profile = profile or {}
             return dict(case=name,method=method,iteration=iteration,
                 winding_dice=result["geometric_dice"],soft_occ_threshold_dice=soft,
                 RR05=result["radius_ratio_p05"],MR05=result["mean_ratio_p05"],
@@ -130,17 +137,21 @@ def main():
                 RR_lt_02=result["radius_ratio_lt_0p2_count"],
                 neg=result["negative_signed_volume_count"],zero=result["zero_signed_volume_count"],
                 fp=result["false_positive_voxels"],fn=result["false_negative_voxels"],
-                optimizer_sec=optimizer_sec,process_sec=process_sec,run=str(run or ""))
+                optimizer_sec=optimizer_sec,process_sec=process_sec,
+                projection_ms=profile.get("projection"),occupancy_ms=profile.get("occupancy"),
+                backward_ms=profile.get("backward"),profile_active_fraction=profile.get("active_fraction"),
+                profile_matched_fraction=profile.get("matched_fraction"),
+                run=str(run or ""))
         _,initial=metrics(case/"source_local.msh")
         rows.append(row("initial",0,initial))
         commands={}
-        for method in METHODS:
+        for method in a.methods:
             if method=="vvf":
                 cmd=[sys.executable,"-m","occtetheart","volume-baseline","--case-dir",str(case),
                      "--output-dir",str(case_out/method),"--solver-iterations","100",
                      "--threads",str(a.threads),"--device",a.eval_device,"--no-visualize"]
             else:
-                cmd=fit_command(case,case_out,meta,method,a.seed,a.inn_lr,a.projection_weight,a.snapshot_every)
+                cmd=fit_command(case,case_out,meta,method,a.seed,a.inn_lr,a.projection_weight,a.snapshot_every,a.iterations)
             commands[method]=cmd
         (case_out/"commands.json").write_text(json.dumps(commands,indent=2))
         for method,cmd in commands.items():
@@ -157,20 +168,26 @@ def main():
                     opt=s["optimizer_wall_time_sec"]
                     it=s["logged_outer_iterations"]
                     soft=None
+                    profile={}
                 else:
-                    s=validate_fit(run,method,a.projection_weight,a.inn_lr)
+                    s=validate_fit(run,method,a.projection_weight,a.inn_lr,a.iterations)
                     opt=s["iterations_sec"]
-                    it=300
+                    it=a.iterations
                     soft=s.get("hard_dice_score")
+                    profile=dict(s.get("sampled_phase_ms",{}))
+                    if method=="profile_occ":
+                        history=[json.loads(line) for line in (run/"loss_history.jsonl").read_text().splitlines()][1:]
+                        profile["active_fraction"]=mean(r["projection_active_fraction"] for r in history)
+                        profile["matched_fraction"]=mean(r["projection_matched_fraction"] for r in history)
                 pred,res=metrics(run/FINAL)
                 save_mask(run/"pred_mask_geometric.nii.gz",pred,ref)
                 (run/"geometric.json").write_text(json.dumps(res,indent=2))
-                final=row(method,it,res,run,opt,seconds,soft)
+                final=row(method,it,res,run,opt,seconds,soft,profile)
                 individual_curve=[row(method,0,initial,run)]
                 if method!="vvf":
                     for path in sorted((run/"trajectory").glob("iter_*.msh")):
                         step=int(path.stem.split("_")[-1])
-                        if step not in (0,300):
+                        if step not in (0,a.iterations):
                             _,r=metrics(path)
                             individual_curve.append(row(method,step,r,run))
                 individual_curve.append(final)
@@ -194,9 +211,9 @@ def main():
                     flush()
     # Paired aggregate only on complete cases; no silent averaging over different inputs.
     by_case={name:{r["method"]:r for r in rows if r["case"]==name} for name in cases}
-    complete=[name for name,d in by_case.items() if all(m in d for m in METHODS)]
+    complete=[name for name,d in by_case.items() if all(m in d for m in a.methods)]
     aggregate=[]
-    for method in METHODS:
+    for method in a.methods:
         rr=[by_case[name][method] for name in complete]
         if rr:
             aggregate.append(dict(method=method,complete_cases=len(rr),total_cases=len(cases),
@@ -204,8 +221,9 @@ def main():
                 mean_RR05=mean(r["RR05"] for r in rr),mean_MR05=mean(r["MR05"] for r in rr),
                 cases_with_invalid=sum(bool(r["neg"] or r["zero"]) for r in rr),
                 mean_optimizer_sec=mean(r["optimizer_sec"] for r in rr),
-                mean_dice_delta_vs_projection=mean(by_case[n][method]["winding_dice"]-
-                                                    by_case[n]["projection"]["winding_dice"] for n in complete)))
+                mean_dice_delta_vs_projection=(mean(by_case[n][method]["winding_dice"]-
+                                                    by_case[n]["projection"]["winding_dice"] for n in complete)
+                                                    if "projection" in a.methods else None)))
     write_csv(out/"aggregate.csv",aggregate)
     print(f"[ok] {out}/summary.csv; complete cases {len(complete)}/{len(cases)}",flush=True)
     if failures:
