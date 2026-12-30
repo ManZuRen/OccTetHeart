@@ -95,6 +95,10 @@ def parse_args():
     parser.add_argument("--projection-weight", type=float, default=0.)
     parser.add_argument("--projection-only-steps", type=int, default=0)
     parser.add_argument("--projection-until", type=int, default=0)
+    parser.add_argument("--projection-vertex-steps", type=int, default=0,
+                        help="Start with XYZ only, then switch to NVP at first rebase.")
+    parser.add_argument("--projection-no-early-surface", action="store_true",
+                        help="Disable surface smoothness only during projection-only steps.")
     parser.add_argument("--save-every", type=int, default=200, help="Compatibility argument. Metrics are recorded every iteration.")
     parser.add_argument("--checkpoint-every", type=int, default=1000, help="Iterations between checkpoints. Set <= 0 to disable.")
     parser.add_argument("--sharpness-start-fraction",type=float,default=0.5,help="Fraction of training holding initial alpha/bias; 0 ramps from the start.")
@@ -684,7 +688,18 @@ def main():
 
     if args.mesh_space and (args.template_msh or (args.mesh_is_local and args.mesh_space != "local")):
         raise ValueError("--mesh-space is only for direct --mesh and must agree with --mesh-is-local")
-    if args.deformation_mode == "nvp":
+    if args.projection_vertex_steps < 0:
+        raise ValueError("projection-vertex-steps must be nonnegative")
+    if args.projection_vertex_steps and (
+        args.deformation_mode != "nvp" or args.projection_weight <= 0
+        or args.projection_vertex_steps != args.rebase_every
+        or args.projection_vertex_steps != args.projection_only_steps
+        or args.projection_vertex_steps >= opt.iterations
+        or min(opt.position_lr_init, opt.position_lr_final) <= 0
+        or args.optimize_global_transform
+    ):
+        raise ValueError("XYZ warm start requires NVP, projection-only first rebase, positive XYZ LR and no global transform")
+    if args.deformation_mode == "nvp" and not args.projection_vertex_steps:
         opt.position_lr_init = opt.position_lr_final = 0.0
     _ensure_pipeline_compat(pipe)
     pipe.model_type = "NVP"
@@ -747,7 +762,18 @@ def main():
     tets.create_from_tetra(training_tetra, spatial_lr_scale=1.0, low_scale_init=False)
     tets.setup_model(pipe)
     tets.training_setup(opt)
-    _configure_deformation(tets, args.deformation_mode)
+    active_deformation_mode = "vertex" if args.projection_vertex_steps else args.deformation_mode
+    _configure_deformation(tets, active_deformation_mode)
+    if args.projection_vertex_steps:
+        # Only the root XYZ parameter is trainable until the first rebase.
+        for group in tets.optimizer.param_groups:
+            if group["name"] != "_xyz":
+                for param in group["params"]:
+                    param.requires_grad_(False)
+                    param.grad = None
+        tets.optimizer.param_groups[:] = [g for g in tets.optimizer.param_groups if g["name"] == "_xyz"]
+        assert [g["name"] for g in tets.optimizer.param_groups] == ["_xyz"]
+        assert tets._xyz.requires_grad and not tets.deformation_code.requires_grad
     global_transform = _create_global_transform(args, training_tetra)
     _add_global_transform_to_optimizer(tets.optimizer, global_transform, args)
     if opt.lambda_surface_smooth > 0 or args.projection_weight > 0:
@@ -762,7 +788,7 @@ def main():
               f"projection_until={args.projection_until}", flush=True)
     reinit_args = _build_reinit_args(pipe, opt)
     reinit_args.deformation_mode = args.deformation_mode
-    print(f"[deformation] mode={args.deformation_mode} reference_trainable={tets._xyz.requires_grad} "
+    print(f"[deformation] mode={active_deformation_mode} reference_trainable={tets._xyz.requires_grad} "
           f"code_trainable={tets.deformation_code.requires_grad} "
           f"optimizer_groups={[g.get('name') for g in tets.optimizer.param_groups]}",flush=True)
 
@@ -977,6 +1003,8 @@ def main():
         profile_mark("tet_quality_flip")
 
         surface_smooth_weight = float(opt.lambda_surface_smooth) * (1.0 + 5.0*float(iteration) / float(total_iterations))
+        if args.projection_no_early_surface and not occupancy_active:
+            surface_smooth_weight = 0.0
         if surface_smooth_weight > 0.0:
             surface_disp_lap_loss = tets.compute_boundary_displacement_laplacian_loss(lod=0, vertices=root_vertices)
             surface_coord_lap_loss = tets.compute_boundary_laplacian_loss(lod=0, vertices=root_vertices)
@@ -999,7 +1027,7 @@ def main():
         profile_mark("regularizers")
         loss.backward()
         profile_mark("backward")
-        if args.deformation_mode != "vertex" and (iteration == 1 or (iteration-1) % args.rebase_every == 0 or iteration == total_iterations):
+        if active_deformation_mode != "vertex" and (iteration == 1 or (iteration-1) % args.rebase_every == 0 or iteration == total_iterations):
             norm = _nvp_gradient_norm(tets)
             nvp_gradient_checks.append({"iteration": iteration, "norm": norm})
             print(f"[nvp-gradient] iter={iteration} norm={norm:.6g}", flush=True)
@@ -1033,6 +1061,9 @@ def main():
                 "soft_dice_score": soft_dice_score,
                 "occupancy_active": occupancy_active,
                 "projection_active": projection_active,
+                "deformation_mode": active_deformation_mode,
+                "optimizer_groups": [g["name"] for g in tets.optimizer.param_groups],
+                "optimizer_lr": {g["name"]: float(g["lr"]) for g in tets.optimizer.param_groups},
                 "quality_weight": quality_weight,
                 "surface_smooth_weight": float(surface_smooth_weight),
                 **{k: render_stats.get(k) for k in ("num_block_assignments", "pair_voxels",
@@ -1117,6 +1148,11 @@ def main():
                     iteration=iteration,
                     source_mesh=source_mesh,
                 )
+                if args.projection_vertex_steps and iteration == args.projection_vertex_steps:
+                    active_deformation_mode = "nvp"
+                    assert [g["name"] for g in tets.optimizer.param_groups] == ["inn_network"]
+                    assert not tets._xyz.requires_grad
+                    print(f"[deformation-switch] iter={iteration} XYZ -> NVP", flush=True)
                 roi_info = rebase_event["roi_info"]
                 gt_occ = rebase_event["gt_occ"]
                 roi_origin = torch.as_tensor(roi_info["roi_origin_xyz"], device=gt_occ.device, dtype=torch.float32)
@@ -1212,6 +1248,9 @@ def main():
         "projection_weight": args.projection_weight,
         "projection_only_steps": args.projection_only_steps,
         "projection_until": args.projection_until,
+        "projection_vertex_steps": args.projection_vertex_steps,
+        "projection_no_early_surface": args.projection_no_early_surface,
+        "hard_dice_method": "soft_occupancy_threshold (not geometric winding)",
         "stage_timings": stage_timings,
         "snapshot_every": args.snapshot_every,
         "volume_shape_zyx": [int(v) for v in gt_mask_zyx.shape],
@@ -1378,9 +1417,9 @@ def main():
     if summary.get("final_soft_dice_score") is not None:
         print(f"[ok] final_soft_dice_score={summary['final_soft_dice_score']:.6f}")
     if summary.get("final_hard_dice_score_roi") is not None:
-        print(f"[ok] final_hard_dice_score_roi={summary['final_hard_dice_score_roi']:.6f}")
+        print(f"[ok] soft_occ_threshold_hard_dice_roi={summary['final_hard_dice_score_roi']:.6f}")
     if summary.get("hard_dice_score") is not None:
-        print(f"[ok] final_hard_dice_score={summary['hard_dice_score']:.6f}")
+        print(f"[ok] soft_occ_threshold_hard_dice_full={summary['hard_dice_score']:.6f}")
     print(f"[ok] rebase_count={len(rebase_history)}")
     print(f"[ok] training_loop_wall_time_sec={training_loop_wall_time_sec:.3f}")
     print(f"[ok] total_wall_time_sec={total_wall_time_sec:.3f}")
