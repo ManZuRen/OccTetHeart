@@ -717,10 +717,10 @@ def main():
     if not np.isfinite(args.projection_weight) or args.projection_weight < 0:
         raise ValueError("Projection weight must be finite and nonnegative.")
     if args.projection_weight > 0 and not (
-        0 <= args.projection_only_steps <= args.projection_until < total_iterations
+        0 <= args.projection_only_steps <= args.projection_until <= total_iterations
         and args.projection_until > 0
     ):
-        raise ValueError("Expected 0 <= projection-only-steps <= projection-until < iterations.")
+        raise ValueError("Expected 0 <= projection-only-steps <= projection-until <= iterations.")
     rebase_dir = Path(model_path) / "rebased_meshes"
     rebase_dir.mkdir(parents=True, exist_ok=True)
 
@@ -922,9 +922,9 @@ def main():
     iterations_start = time.perf_counter()
     stage_start = iterations_start
     stage_timings = []
-    stage_ends = ((args.projection_only_steps, args.projection_until, total_iterations)
-                  if args.projection_weight > 0 else
-                  (*[int(round(total_iterations*x)) for x in args.phase_breaks], total_iterations))
+    stage_ends = {int(round(total_iterations*x)) for x in args.phase_breaks} | {total_iterations}
+    if args.projection_weight > 0:
+        stage_ends.update((args.projection_only_steps, args.projection_until))
     for iteration in progress_bar:
         profile_this = iteration <= profile_steps
         phase_times = {}
@@ -1337,7 +1337,8 @@ def main():
         "total_wall_time_sec": total_wall_time_sec,
         "final_total_loss": float(loss_history[-1]["total_loss"]) if loss_history else None,
         "final_occ_loss": float(loss_history[-1]["occ_loss"]) if loss_history else None,
-        "final_soft_dice_score": float(loss_history[-1]["soft_dice_score"]) if loss_history else None,
+        "final_soft_dice_score": (float(loss_history[-1]["soft_dice_score"])
+                                  if loss_history and loss_history[-1]["soft_dice_score"] is not None else None),
         "initial_hard_dice_score_roi": initial_hard_dice_score_roi,
         "final_hard_dice_score_roi": float(final_hard_dice_score_roi),
         "hard_dice_improvement_roi": None

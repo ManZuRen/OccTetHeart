@@ -1,0 +1,217 @@
+"""Four-way controlled comparison: VVF, projection, projection+occ, occ."""
+import argparse
+import csv
+from datetime import datetime
+import json
+import math
+import os
+from pathlib import Path
+import sys
+from statistics import mean
+
+from occtetheart.benchmark_fit import command, ARMS
+from occtetheart.benchmark_vvf_refine import FINAL, run_command, checked_mesh, check_target
+from occtetheart.synthetic import BENCHMARK_CASES
+from occtetheart.surface_projection import phase_flags
+
+METHODS = ("vvf", "projection", "projection_occ", "occupancy")
+
+
+def fit_command(case, out, meta, method, seed, lr, weight, snapshot):
+    base = next(arm for arm in ARMS if arm[0] == "batch16k")
+    cmd = command(case, out, 300, seed, (method, *base[1:]))
+    for flag,value in (("--label-value", meta["label_value"]),("--target-rescale",meta["scale"]),
+                       ("--snapshot-every",snapshot)):
+        cmd[cmd.index(flag)+1] = str(value)
+    cmd += ["--inn_lr_init",str(lr),"--save-final-volume","--no-timestamp-output"]
+    if method != "occupancy":
+        # Identical projection weight for projection-only and joint.
+        cmd += ["--projection-weight",str(weight),
+                "--projection-only-steps","300" if method=="projection" else "0",
+                "--projection-until","300"]
+    return cmd
+
+
+def write_csv(path, rows):
+    if not rows:
+        return
+    with path.open("w",newline="") as f:
+        w=csv.DictWriter(f,fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+
+
+def validate_fit(run, method, weight, lr):
+    s=json.loads((run/"training_summary.json").read_text())
+    if (s["iterations"]!=300 or s["rebase_count"]!=2 or s["optimize_global_transform"]
+        or set(s["optimizer_groups"])!={"inn_network"} or s["reference_trainable"]
+        or s["deformation_code_trainable"] or not math.isclose(s["inn_lr_init"],lr)
+        or s["loss_roi_z_mode"]!="full"):
+        raise RuntimeError(f"Unexpected training configuration: {run}")
+    hist=[json.loads(x) for x in (run/"loss_history.jsonl").read_text().splitlines()][1:]
+    if len(hist)!=300:
+        raise RuntimeError(f"Incomplete training: {run}")
+    for i,r in enumerate(hist,1):
+        proj,occ=phase_flags(i,300 if method=="projection" else 0,300,
+                             0 if method=="occupancy" else weight)
+        q=(.05,.2,1.)[(i-1)//100]
+        if (r["iteration"]!=i or r["projection_active"]!=proj or r["occupancy_active"]!=occ
+            or r["optimizer_groups"]!=["inn_network"] or not math.isclose(r["quality_weight"],q)
+            or (not occ and (r["pair_voxels"]!=0 or r["soft_dice_score"] is not None))):
+            raise RuntimeError(f"Wrong loss schedule: {run} at step {i}")
+    return s
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--cases",nargs="+",choices=BENCHMARK_CASES,
+                   help="Generate selected analytic cases; defaults to all six if no --case-dir.")
+    p.add_argument("--case-dir",type=Path,action="append",default=[],
+                   help="Add an existing case containing source_local.msh, target.nii.gz, demo.json. Repeat for multiple.")
+    p.add_argument("--out",type=Path)
+    p.add_argument("--inn-lr",type=float,default=.001)
+    p.add_argument("--projection-weight",type=float,default=.1)
+    p.add_argument("--seed",type=int,default=42)
+    p.add_argument("--snapshot-every",type=int,default=50)
+    p.add_argument("--threads",type=int,default=8)
+    p.add_argument("--eval-device",default="cuda")
+    p.add_argument("--visualize",action="store_true")
+    a=p.parse_args()
+    if (not all(math.isfinite(x) and x>0 for x in (a.inn_lr,a.projection_weight))
+        or a.snapshot_every<0 or a.threads<1):
+        p.error("Invalid weights, snapshot interval or thread count")
+    from occtetheart.demo import make_demo
+    from occtetheart.geometry import load_volume,foreground
+    from occtetheart.volume_baseline import evaluate,tets_of,save_mask,quality
+    root=Path(os.getenv("ROOT","/mnt/nas/PrivateSpace/limingxuan/z/OccTetHeart"))
+    out=(a.out or root/"outputs"/datetime.now().strftime("occupancy_bench_%Y%m%d_%H%M%S")).resolve()
+    out.mkdir(parents=True,exist_ok=False)
+    print(f"[output] {out}",flush=True)
+    selected=a.cases if a.cases is not None else ([] if a.case_dir else BENCHMARK_CASES)
+    cases={name:make_demo(out/"cases"/name,name) for name in selected}
+    for folder in a.case_dir:
+        folder=folder.resolve()
+        if folder.name in cases:
+            p.error(f"Duplicate case name: {folder.name}")
+        cases[folder.name]=folder
+    (out/"protocol.json").write_text(json.dumps(dict(methods=METHODS, nvp_steps=300,
+        vvf_outer_iteration_cap=100, projection_weight=a.projection_weight, inn_lr=a.inn_lr,
+        quality_weights=[.05,.2,1.], seed=a.seed, rebase_every=100,
+        dice="full-volume voxel-center winding threshold .5, no smoothing",
+        cases={k:str(v) for k,v in cases.items()}),indent=2))
+    rows,curve,failures=[],[],[]
+    def flush():
+        write_csv(out/"summary.csv",rows)
+        write_csv(out/"trajectory.csv",curve)
+        write_csv(out/"failures.csv",failures)
+    for name,case in cases.items():
+        case_out=out/"runs"/name
+        case_out.mkdir(parents=True)
+        meta=json.loads((case/"demo.json").read_text())
+        if meta.get("source_space","local")!="local":
+            raise ValueError(f"Case source must already be local: {case}")
+        scale=float(meta["scale"])
+        ref=load_volume(case/"target.nii.gz")
+        gt=foreground(ref["array"],[meta["label_value"]])
+        original=checked_mesh(case/"source_local.msh")
+        if not gt.any() or not math.isfinite(scale) or scale<=0:
+            raise ValueError(f"Invalid case: {case}")
+        initial_quality=quality(original.points,tets_of(original))
+        if initial_quality["negative_signed_volume_count"] or initial_quality["zero_signed_volume_count"]:
+            raise ValueError(f"Initial mesh must have positive tetrahedra: {case}")
+        def metrics(path):
+            mesh=checked_mesh(path,original)
+            return evaluate(mesh.points,tets_of(mesh),ref,scale,gt,a.eval_device)
+        def row(method,iteration,result,run=None,optimizer_sec=None,process_sec=None,soft=None):
+            return dict(case=name,method=method,iteration=iteration,
+                winding_dice=result["geometric_dice"],soft_occ_threshold_dice=soft,
+                RR05=result["radius_ratio_p05"],MR05=result["mean_ratio_p05"],
+                RR50=result["radius_ratio_p50"],MR50=result["mean_ratio_p50"],
+                RR_lt_02=result["radius_ratio_lt_0p2_count"],
+                neg=result["negative_signed_volume_count"],zero=result["zero_signed_volume_count"],
+                fp=result["false_positive_voxels"],fn=result["false_negative_voxels"],
+                optimizer_sec=optimizer_sec,process_sec=process_sec,run=str(run or ""))
+        _,initial=metrics(case/"source_local.msh")
+        rows.append(row("initial",0,initial))
+        commands={}
+        for method in METHODS:
+            if method=="vvf":
+                cmd=[sys.executable,"-m","occtetheart","volume-baseline","--case-dir",str(case),
+                     "--output-dir",str(case_out/method),"--solver-iterations","100",
+                     "--threads",str(a.threads),"--device",a.eval_device,"--no-visualize"]
+            else:
+                cmd=fit_command(case,case_out,meta,method,a.seed,a.inn_lr,a.projection_weight,a.snapshot_every)
+            commands[method]=cmd
+        (case_out/"commands.json").write_text(json.dumps(commands,indent=2))
+        for method,cmd in commands.items():
+            run=case_out/method
+            print(f"[case] {name} / {method}",flush=True)
+            try:
+                seconds=run_command(cmd,case_out/f"{method}.log")
+                checked_mesh(run/"tetra_initial_local.msh",original,same_points=True)
+                check_target(run/"gt_mask.nii.gz",ref,gt)
+                if method=="vvf":
+                    s=json.loads((run/"training_summary.json").read_text())
+                    if s["solver_iteration_cap"]!=100 or not s["connectivity_preserved"]:
+                        raise RuntimeError("Wrong VVF configuration")
+                    opt=s["optimizer_wall_time_sec"]
+                    it=s["logged_outer_iterations"]
+                    soft=None
+                else:
+                    s=validate_fit(run,method,a.projection_weight,a.inn_lr)
+                    opt=s["iterations_sec"]
+                    it=300
+                    soft=s.get("hard_dice_score")
+                pred,res=metrics(run/FINAL)
+                save_mask(run/"pred_mask_geometric.nii.gz",pred,ref)
+                (run/"geometric.json").write_text(json.dumps(res,indent=2))
+                final=row(method,it,res,run,opt,seconds,soft)
+                individual_curve=[row(method,0,initial,run)]
+                if method!="vvf":
+                    for path in sorted((run/"trajectory").glob("iter_*.msh")):
+                        step=int(path.stem.split("_")[-1])
+                        if step not in (0,300):
+                            _,r=metrics(path)
+                            individual_curve.append(row(method,step,r,run))
+                individual_curve.append(final)
+                rows.append(final)
+                curve.extend(individual_curve)
+                print(f"[result] {name}/{method} winding_dice={res['geometric_dice']:.6f} "
+                      f"RR05={res['radius_ratio_p05']:.4f} neg={res['negative_signed_volume_count']} "
+                      f"optimizer_sec={opt:.3f}",flush=True)
+            except Exception as exc:
+                failures.append(dict(case=name,method=method,error=str(exc),log=str(case_out/f"{method}.log")))
+                print(f"[failed] {name}/{method}: {exc}",flush=True)
+            flush()
+            if a.visualize and any(r["case"]==name and r["method"]==method for r in rows):
+                try:
+                    run_command([sys.executable,"-m","occtetheart","visualize","--run-dir",str(run),
+                                 "--pred-mask",str(run/"pred_mask_geometric.nii.gz")],
+                                case_out/f"{method}_visualize.log")
+                except Exception as exc:
+                    failures.append(dict(case=name,method=method+"_visualize",error=str(exc),
+                                         log=str(case_out/f"{method}_visualize.log")))
+                    flush()
+    # Paired aggregate only on complete cases; no silent averaging over different inputs.
+    by_case={name:{r["method"]:r for r in rows if r["case"]==name} for name in cases}
+    complete=[name for name,d in by_case.items() if all(m in d for m in METHODS)]
+    aggregate=[]
+    for method in METHODS:
+        rr=[by_case[name][method] for name in complete]
+        if rr:
+            aggregate.append(dict(method=method,complete_cases=len(rr),total_cases=len(cases),
+                mean_winding_dice=mean(r["winding_dice"] for r in rr),
+                mean_RR05=mean(r["RR05"] for r in rr),mean_MR05=mean(r["MR05"] for r in rr),
+                cases_with_invalid=sum(bool(r["neg"] or r["zero"]) for r in rr),
+                mean_optimizer_sec=mean(r["optimizer_sec"] for r in rr),
+                mean_dice_delta_vs_projection=mean(by_case[n][method]["winding_dice"]-
+                                                    by_case[n]["projection"]["winding_dice"] for n in complete)))
+    write_csv(out/"aggregate.csv",aggregate)
+    print(f"[ok] {out}/summary.csv; complete cases {len(complete)}/{len(cases)}",flush=True)
+    if failures:
+        print(f"[warning] see {out}/failures.csv",flush=True)
+        sys.exit(1)
+
+
+if __name__=="__main__":
+    main()

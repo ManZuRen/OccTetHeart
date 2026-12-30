@@ -43,9 +43,9 @@ def make_demo(root, case="box"):
     target = vertices * stretch + shift
     points = (np.moveaxis(np.indices(shape), 0, -1) - (np.array(shape)-1)/2)*spacing*.01
     labels = (np.abs((points-shift)/stretch) <= .065).all(axis=-1).astype(np.uint8)
-    if case == "tube":
-        from occtetheart.synthetic import tube
-        vertices,target,cells,shape,spacing,labels=tube()
+    if case != "box":
+        from occtetheart.synthetic import benchmark_shape
+        vertices,target,cells,shape,spacing,labels=benchmark_shape(case)
         affine[:3,:3]=direction@np.diag(spacing)
     label = root/"target.nii.gz"
     image = nib.Nifti1Image(labels, affine)
@@ -68,12 +68,12 @@ def main():
     p.add_argument("--fit", action="store_true", help="Run the real CUDA fitting trainer")
     p.add_argument("--iterations", type=int, default=100)
     p.add_argument("--mode", choices=("nvp", "vertex", "hybrid"), default="nvp")
-    p.add_argument("--case",choices=("box","tube"),default="tube")
+    from occtetheart.synthetic import BENCHMARK_CASES
+    p.add_argument("--case",choices=("box",*BENCHMARK_CASES),default="tube")
     p.add_argument("--snapshot-every",type=int,default=1)
     p.add_argument("--video-fps",type=int,default=12)
     p.add_argument("--loss-roi-z-mode",choices=("full","union","gt_nonempty_slices"),default="full")
     p.add_argument("--rebase-every",type=int,default=100)
-    p.add_argument("--adaptive-support", action="store_true", help="Opt in to adaptive AABB expansion (default: zero expansion).")
     p.add_argument("--lambda-quality",type=float,default=None)
     p.add_argument("--lambda-quality-final",type=float,default=None)
     p.add_argument("--lambda-quality-mid",type=float,default=.2)
@@ -87,7 +87,6 @@ def main():
     if a.fit:
         global_enabled = a.global_transform
         extra = [] if global_enabled else ["--no-optimize-global-transform"]
-        extra += ["--adaptive-support"] if a.adaptive_support else ["--soft-boundary-width", "0"]
         q0 = a.lambda_quality if a.lambda_quality is not None else (.05 if a.case=="tube" else 3.)
         q1 = a.lambda_quality_final if a.lambda_quality_final is not None else (1. if a.case=="tube" else 3.)
         extra += ["--lambda_quality",str(q0),"--lambda_quality_final",str(q1),
@@ -102,7 +101,7 @@ def main():
                         "--label-nifti", str(root/"target.nii.gz"), "--label-value", "1",
                         "--iterations", str(a.iterations), "--deformation-mode", a.mode,
                         "--rebase-every", str(a.rebase_every), "--render-mode", "prob_union",
-                        "--loss-roi-z-mode", a.loss_roi_z_mode,
+                        "--adaptive-support", "--loss-roi-z-mode", a.loss_roi_z_mode,
                         "--save-final-volume", "--model-path", str(root/"fit"),
                         "--snapshot-every",str(a.snapshot_every),*extra], check=True)
         runs = list((root/"fit").glob("*/training_summary.json"))
