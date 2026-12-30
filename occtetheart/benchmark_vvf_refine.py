@@ -1,7 +1,7 @@
 """VVF -> OccTetHeart continuation on exactly the same voxel labels.
 
 No registration or access to target_local.msh. Use the same fit configuration
-for direct and warm-start fitting. Evaluate all stages with the common hard
+for direct and warm-start fitting except the explicit warm-start quality weights. Evaluate all stages with the common hard
 geometric occupancy evaluator, rather than a threshold on soft occupancy.
 """
 import argparse
@@ -63,14 +63,21 @@ def main():
     p.add_argument("--vvf-run", type=Path, help="Reuse a completed VVF run (requires --case-dir)")
     p.add_argument("--out", type=Path)
     p.add_argument("--iterations", type=int, default=150)
+    p.add_argument("--vvf-iterations", type=int, default=25, help="VVF outer iteration cap")
+    p.add_argument("--refine-quality", type=float, nargs=3, default=(1., 3., 5.),
+                   metavar=("EARLY", "MID", "LATE"), help="Quality weights for VVF warm-start fitting")
+    p.add_argument("--also-matched", action="store_true", help="Also use original quality weights on the same VVF output")
     p.add_argument("--snapshot-every", type=int, default=25)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--eval-device", default="cuda")
     p.add_argument("--visualize", action="store_true", help="Export final interactive HTML scenes")
     a = p.parse_args()
-    if a.iterations < 1 or a.snapshot_every < 0 or a.threads < 1:
+    if a.iterations < 1 or a.vvf_iterations < 1 or a.snapshot_every < 0 or a.threads < 1:
         p.error("Invalid iteration, snapshot or thread count")
+    import math
+    if any(not math.isfinite(w) or w < 0 for w in a.refine_quality):
+        p.error("Quality weights must be finite and nonnegative")
     if a.vvf_run and not a.case_dir:
         p.error("--vvf-run requires --case-dir")
     from occtetheart.volume_baseline import evaluate, quality, tets_of, save_mask
@@ -96,14 +103,14 @@ def main():
     if not a.vvf_run:
         cmd = [sys.executable, "-m", "occtetheart", "volume-baseline", "--case-dir", str(case),
                "--output-dir", str(vvf), "--threads", str(a.threads),
-               "--device", a.eval_device, "--no-visualize"]
+               "--device", a.eval_device, "--solver-iterations", str(a.vvf_iterations), "--no-visualize"]
         commands["vvf"] = cmd
         run_command(cmd, out/"vvf.log")
     vvf_summary = json.loads((vvf/"training_summary.json").read_text())
     if (vvf_summary.get("method") != "Versatile Volume Fitting" or
-            vvf_summary.get("solver_iteration_cap") != 100 or
+            vvf_summary.get("solver_iteration_cap") != a.vvf_iterations or
             not vvf_summary.get("connectivity_preserved")):
-        raise ValueError("Expected official VVF output with 100-outer-iteration cap")
+        raise ValueError(f"Expected VVF output with {a.vvf_iterations}-outer-iteration cap")
     checked_mesh(vvf/"tetra_initial_local.msh", original, same_points=True)
     check_target(vvf/"gt_mask.nii.gz", ref, gt)
     vvf_mesh = checked_mesh(vvf/FINAL, original)
@@ -112,20 +119,30 @@ def main():
         raise ValueError("VVF returned invalid elements; cannot silently reorient them for continuation")
 
     # Use exactly the previous batch16k configuration (pure NVP, 6^3,
-    # 16384 pair batch, full loss ROI, zero expansion). Both arms are identical
-    # except for their starting coordinates.
+    # 16384 pair batch, full loss ROI, zero expansion). The main warm-start
+    # arm increases the quality weights explicitly; optional matched arm
+    # isolates initialization from the change in weights.
     base = next(arm for arm in ARMS if arm[0] == "batch16k")
     runs = {}
     process_times = {}
-    for name, mesh_path in (("direct", source), ("vvf_then_occ", vvf/FINAL)):
+    arms = [("direct", source), ("vvf_then_occ", vvf/FINAL)]
+    if a.also_matched:
+        arms.append(("vvf_then_occ_matched", vvf/FINAL))
+    for name, mesh_path in arms:
         arm = (name, *base[1:])
         cmd = fit_command(case, out, a.iterations, a.seed, arm)
         cmd[cmd.index("--mesh")+1] = str(mesh_path)
         cmd[cmd.index("--snapshot-every")+1] = str(a.snapshot_every)
+        if name == "vvf_then_occ":
+            for flag, weight in zip(("--lambda_quality", "--lambda-quality-mid", "--lambda_quality_final"), a.refine_quality):
+                cmd[cmd.index(flag)+1] = str(weight)
         cmd += ["--save-final-volume", "--no-timestamp-output"]
         commands[name] = cmd
         runs[name] = out/name
     (out/"commands.json").write_text(json.dumps(commands, indent=2))
+    (out/"protocol.json").write_text(json.dumps(dict(dice="geometric winding-number, full NIfTI, binary",
+        vvf_iteration_cap=a.vvf_iterations, vvf_logged_outer_iterations=vvf_summary.get("logged_outer_iterations"),
+        refine_quality=a.refine_quality, vvf_run=str(vvf)), indent=2))
     for name in runs:
         process_times[name] = run_command(commands[name], out/f"{name}.log")
     vvf_sec = float(vvf_summary["optimizer_wall_time_sec"])
@@ -151,6 +168,8 @@ def main():
     pred, vvf_result = metrics(vvf/FINAL, original)
     rows.append(row("vvf", "", vvf_result, total_opt_sec=vvf_sec, run=vvf))
     curve.append(row("vvf_then_occ", 0, vvf_result, run=vvf))
+    if a.also_matched:
+        curve.append(row("vvf_then_occ_matched", 0, vvf_result, run=vvf))
     curve.append(row("direct", 0, initial, run=case))
     for name, run in runs.items():
         expected = original if name == "direct" else vvf_mesh
@@ -166,7 +185,7 @@ def main():
         save_mask(mask_path, pred, ref)
         (run/"geometric.json").write_text(json.dumps(result, indent=2))
         final = row(name, a.iterations, result, seconds,
-                    seconds + (vvf_sec if name == "vvf_then_occ" else 0),
+                    seconds + (vvf_sec if name != "direct" else 0),
                     run, process_times[name])
         rows.append(final)
         for snapshot in sorted((run/"trajectory").glob("iter_*.msh")):

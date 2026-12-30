@@ -150,14 +150,15 @@ def main():
     p.add_argument("--target-rescale", type=float)
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--binary", type=Path)
+    p.add_argument("--solver-iterations", type=int, default=100, help="VVF outer iteration cap; early convergence may stop earlier")
     p.add_argument("--compare-run", type=Path, help="Optional completed OccTetHeart run on exactly the same source and mask")
     p.add_argument("--device", default="cpu", help="Device for geometric evaluation only; solver is CPU/OpenMP")
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--prepare-only", action="store_true")
     p.add_argument("--no-visualize", action="store_true")
     a = p.parse_args()
-    if a.threads < 1:
-        p.error("--threads must be positive")
+    if a.threads < 1 or a.solver_iterations < 1:
+        p.error("--threads and --solver-iterations must be positive")
     if a.case_dir:
         if a.mesh or a.label_nifti:
             p.error("Use either --case-dir or --mesh/--label-nifti")
@@ -187,21 +188,28 @@ def main():
         label_nifti=str(a.label_nifti.resolve()), label_value=label, target_rescale=scale,
         mesh_space="local", input_mesh=str(a.mesh.resolve()), input_reoriented_tetrahedra=corrected,
         target_surface_vertices=len(target_v), target_surface_faces=len(target_f),
-        output_type="tetrahedral", solver_iteration_cap=100, omp_threads=a.threads)
+        output_type="tetrahedral", solver_iteration_cap=a.solver_iterations, omp_threads=a.threads)
     (out/"input_summary.json").write_text(json.dumps(summary, indent=2))
     if a.prepare_only:
         print("[prepared]", out)
         return
     root = Path(os.environ.get("VVF_ROOT", "/mnt/nas/PrivateSpace/limingxuan/z/OccTetHeart/third_party/vvf"))
-    binary = (a.binary or root/"build/bin/geogram_smooth").resolve()
+    binary_name = "geogram_smooth" if a.solver_iterations == 100 else "geogram_smooth_capped"
+    binary = (a.binary or root/"build/bin"/binary_name).resolve()
     if not binary.is_file():
         raise FileNotFoundError(f"Solver missing: {binary}. Run scripts/setup_volume_baseline.sh")
     env = dict(os.environ, OMP_NUM_THREADS=str(a.threads))
+    solver_cmd = [str(binary), str(out/"source.mesh"), str(out/"target.obj")]
+    if a.solver_iterations != 100:
+        solver_cmd.append(str(a.solver_iterations))
     start = time.perf_counter()
     with (out/"solver.log").open("w") as log:
-        subprocess.run([str(binary), str(out/"source.mesh"), str(out/"target.obj")],
+        subprocess.run(solver_cmd,
                        cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
     elapsed = time.perf_counter()-start
+    solver_log = (out/"solver.log").read_text(errors="replace")
+    if a.solver_iterations != 100 and f"[occ-vvf] outer_iteration_cap={a.solver_iterations}\n" not in solver_log:
+        raise RuntimeError("Capped VVF binary did not confirm the requested iteration cap")
     result = meshio.read(out/"output.mesh")
     final = validate_solver_output(out/"input.mesh", result, v, c)
     write_msh(out/"tetra_final_soft_volume_rebase.msh", final, c)
@@ -210,6 +218,7 @@ def main():
     save_mask(out/"pred_mask_final.nii.gz", pred, ref)
     sha_path = binary.parent.parent/"upstream_commit.txt"
     summary.update(initial=initial, final=fitted, optimizer_wall_time_sec=elapsed,
+                   solver_command=solver_cmd, logged_outer_iterations=solver_log.count("Optimization iteration #"),
                    initial_geometric_dice=initial["geometric_dice"], final_geometric_dice=fitted["geometric_dice"],
                    upstream_commit=sha_path.read_text().strip() if sha_path.exists() else None,
                    connectivity_preserved=True, visualization_trajectory="initial/final only")
