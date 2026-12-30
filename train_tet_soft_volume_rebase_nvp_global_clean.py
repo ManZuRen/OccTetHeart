@@ -36,6 +36,7 @@ from occtetheart.geometry import (
     transformed_mesh, tetra_with_geometry, write_mesh,
 )
 from eval_tet_mesh import evaluate_tetra_mesh_quality
+from occtetheart.surface_projection import phase_flags
 
 
 def parse_args():
@@ -91,6 +92,9 @@ def parse_args():
     parser.add_argument("--binary-thresh", type=float, default=0.5, help="Threshold used for hard Dice export.")
     parser.add_argument("--lambda-volume-dice", type=float, default=1.0, help="Weight of the 3D Dice loss.")
     parser.add_argument("--lambda-volume-l1", type=float, default=0.5, help="Weight of the L1 loss on the rendered occupancy volume.")
+    parser.add_argument("--projection-weight", type=float, default=0.)
+    parser.add_argument("--projection-only-steps", type=int, default=0)
+    parser.add_argument("--projection-until", type=int, default=0)
     parser.add_argument("--save-every", type=int, default=200, help="Compatibility argument. Metrics are recorded every iteration.")
     parser.add_argument("--checkpoint-every", type=int, default=1000, help="Iterations between checkpoints. Set <= 0 to disable.")
     parser.add_argument("--sharpness-start-fraction",type=float,default=0.5,help="Fraction of training holding initial alpha/bias; 0 ramps from the start.")
@@ -695,6 +699,13 @@ def main():
     total_iterations = int(opt.iterations)
     if total_iterations <= 0:
         raise ValueError("--iterations must be positive.")
+    if not np.isfinite(args.projection_weight) or args.projection_weight < 0:
+        raise ValueError("Projection weight must be finite and nonnegative.")
+    if args.projection_weight > 0 and not (
+        0 <= args.projection_only_steps <= args.projection_until < total_iterations
+        and args.projection_until > 0
+    ):
+        raise ValueError("Expected 0 <= projection-only-steps <= projection-until < iterations.")
     rebase_dir = Path(model_path) / "rebased_meshes"
     rebase_dir.mkdir(parents=True, exist_ok=True)
 
@@ -739,8 +750,16 @@ def main():
     _configure_deformation(tets, args.deformation_mode)
     global_transform = _create_global_transform(args, training_tetra)
     _add_global_transform_to_optimizer(tets.optimizer, global_transform, args)
-    if opt.lambda_surface_smooth > 0:
+    if opt.lambda_surface_smooth > 0 or args.projection_weight > 0:
         _setup_full_boundary_surface_regularizer(tets, lod=0)
+    projector = None
+    if args.projection_weight > 0:
+        from occtetheart.surface_projection import SurfaceProjector
+        projector = SurfaceProjector.from_mask(gt_mask_zyx, volume, args.target_rescale, spacing_xyz)
+        print(f"[projection] source_faces={len(tets.boundary_face_indices)} "
+              f"target_faces={len(projector.tri)} weight={args.projection_weight:g} "
+              f"projection_only=1:{args.projection_only_steps} "
+              f"projection_until={args.projection_until}", flush=True)
     reinit_args = _build_reinit_args(pipe, opt)
     reinit_args.deformation_mode = args.deformation_mode
     print(f"[deformation] mode={args.deformation_mode} reference_trainable={tets._xyz.requires_grad} "
@@ -875,6 +894,11 @@ def main():
     samples = []
     torch.cuda.synchronize()
     iterations_start = time.perf_counter()
+    stage_start = iterations_start
+    stage_timings = []
+    stage_ends = ((args.projection_only_steps, args.projection_until, total_iterations)
+                  if args.projection_weight > 0 else
+                  (*[int(round(total_iterations*x)) for x in args.phase_breaks], total_iterations))
     for iteration in progress_bar:
         profile_this = iteration <= profile_steps
         phase_times = {}
@@ -916,21 +940,38 @@ def main():
                                                    global_transform, source_mesh, vertices=render_vertices)
             pending_snapshot = None
         profile_mark("mesh_snapshot")
-        pred_pkg = _forward_soft_volume_occ(
-            train_render_args,
-            tets,
-            tuple(int(v) for v in roi_info["roi_shape_zyx"]),
-            voxel_spacing,
-            roi_origin,
-            global_transform=global_transform,
-            vertices=render_vertices,
-        )
-        if pred_pkg["stats"]["num_active_tetrahedra"] == 0:
-            raise RuntimeError("No tetrahedra in the training ROI. Check alignment, units and mesh coordinates.")
-        pred_occ = pred_pkg["render"]
+        projection_active, occupancy_active = phase_flags(
+            iteration, args.projection_only_steps, args.projection_until, args.projection_weight)
+        if occupancy_active:
+            pred_pkg = _forward_soft_volume_occ(
+                train_render_args,
+                tets,
+                tuple(int(v) for v in roi_info["roi_shape_zyx"]),
+                voxel_spacing,
+                roi_origin,
+                global_transform=global_transform,
+                vertices=render_vertices,
+            )
+            if pred_pkg["stats"]["num_active_tetrahedra"] == 0:
+                raise RuntimeError("No tetrahedra in the training ROI. Check alignment, units and mesh coordinates.")
+            pred_occ = pred_pkg["render"]
+            render_stats = pred_pkg["stats"]
+        else:
+            render_stats = dict(num_active_tetrahedra=0, num_nonempty_blocks=0,
+                                num_block_assignments=0, pair_voxels=0, num_pair_batches=0,
+                                checkpoint_pair_batches=False, occupancy_backend="skipped")
         profile_mark("occupancy")
-        dice_loss, l1_loss, occ_loss = _compute_occ_losses(pred_occ, gt_occ, args)
+        if occupancy_active:
+            dice_loss, l1_loss, occ_loss = _compute_occ_losses(pred_occ, gt_occ, args)
+        else:
+            dice_loss = l1_loss = occ_loss = zero
         profile_mark("dice_l1")
+        projection_raw = zero
+        if projection_active:
+            projection_vertices = global_transform(root_vertices) if global_transform is not None else root_vertices
+            projection_raw = projector.loss(projection_vertices, tets.boundary_face_indices)
+        projection_loss = args.projection_weight * projection_raw
+        profile_mark("projection")
         quality_weight = _scheduled_quality_weight(args, opt, iteration, total_iterations)
         reg_loss, quality_loss = _tet_regularizers(root_vertices, tets.level_cells[0], opt, quality_weight, zero)
         profile_mark("tet_quality_flip")
@@ -952,7 +993,7 @@ def main():
         global_reg_loss = (_global_transform_regularization(global_transform, args)
                            if global_transform is not None else zero)
 
-        loss = occ_loss + reg_loss + quality_loss + surface_smooth_loss + global_reg_loss
+        loss = occ_loss + reg_loss + quality_loss + surface_smooth_loss + global_reg_loss + projection_loss
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Non-finite loss at iteration {iteration}. Inspect element quality and coordinates.")
         profile_mark("regularizers")
@@ -979,20 +1020,25 @@ def main():
             metrics = dict(total_loss=loss, occ_loss=occ_loss, dice_loss=dice_loss,
                            l1_loss=l1_loss, quality_loss=quality_loss, surface_smooth_loss=surface_smooth_loss,
                            surface_disp_lap_loss=surface_disp_lap_loss, surface_coord_lap_loss=surface_coord_lap_loss,
-                           surface_dihedral_loss=surface_dihedral_loss, reg_loss=reg_loss, global_reg_loss=global_reg_loss)
+                           surface_dihedral_loss=surface_dihedral_loss, reg_loss=reg_loss, global_reg_loss=global_reg_loss,
+                           projection_loss=projection_loss, projection_raw_loss=projection_raw)
             values = dict(zip(metrics, torch.stack([v.reshape(()) for v in metrics.values()]).tolist()))
-            soft_dice_score = 1.0 - values["dice_loss"]
+            soft_dice_score = 1.0 - values["dice_loss"] if occupancy_active else None
+            if not occupancy_active:
+                values["dice_loss"] = values["l1_loss"] = None
             ema_loss = 0.4 * values["total_loss"] + 0.6 * ema_loss
             snapshot = {
                 "iteration": int(iteration),
                 **values,
                 "soft_dice_score": soft_dice_score,
+                "occupancy_active": occupancy_active,
+                "projection_active": projection_active,
                 "quality_weight": quality_weight,
                 "surface_smooth_weight": float(surface_smooth_weight),
-                **{k: pred_pkg["stats"].get(k) for k in ("num_block_assignments", "pair_voxels",
+                **{k: render_stats.get(k) for k in ("num_block_assignments", "pair_voxels",
                     "num_pair_batches", "checkpoint_pair_batches")},
-                "num_active_tetrahedra": int(pred_pkg["stats"]["num_active_tetrahedra"]),
-                "num_nonempty_blocks": int(pred_pkg["stats"]["num_nonempty_blocks"]),
+                "num_active_tetrahedra": int(render_stats["num_active_tetrahedra"]),
+                "num_nonempty_blocks": int(render_stats["num_nonempty_blocks"]),
                 "alpha": float(train_render_args.alpha),
                 "halfspace_bias": float(train_render_args.halfspace_bias),
                 "ema_total_loss": float(ema_loss),
@@ -1000,14 +1046,19 @@ def main():
                 "global_transform": _global_transform_summary(global_transform),
             }
             loss_history.append(snapshot)
-            last_render_stats = dict(pred_pkg["stats"])
+            if occupancy_active:
+                last_render_stats = dict(render_stats)
 
             if tb_writer is not None:
                 tb_writer.add_scalar("soft_volume_rebase_train/total_loss", snapshot["total_loss"], iteration)
                 tb_writer.add_scalar("soft_volume_rebase_train/occ_loss", snapshot["occ_loss"], iteration)
-                tb_writer.add_scalar("soft_volume_rebase_train/dice_loss", snapshot["dice_loss"], iteration)
-                tb_writer.add_scalar("soft_volume_rebase_train/soft_dice_score", snapshot["soft_dice_score"], iteration)
-                tb_writer.add_scalar("soft_volume_rebase_train/l1_loss", snapshot["l1_loss"], iteration)
+                if occupancy_active:
+                    tb_writer.add_scalar("soft_volume_rebase_train/dice_loss", snapshot["dice_loss"], iteration)
+                if occupancy_active:
+                    tb_writer.add_scalar("soft_volume_rebase_train/soft_dice_score", snapshot["soft_dice_score"], iteration)
+                if occupancy_active:
+                    tb_writer.add_scalar("soft_volume_rebase_train/l1_loss", snapshot["l1_loss"], iteration)
+                tb_writer.add_scalar("soft_volume_rebase_train/projection_loss", snapshot["projection_loss"], iteration)
                 tb_writer.add_scalar("soft_volume_rebase_train/quality_loss", snapshot["quality_loss"], iteration)
                 tb_writer.add_scalar("soft_volume_rebase_train/quality_weight", quality_weight, iteration)
                 tb_writer.add_scalar("soft_volume_rebase_train/surface_smooth_loss", snapshot["surface_smooth_loss"], iteration)
@@ -1030,7 +1081,8 @@ def main():
             progress_bar.set_postfix(
                 {
                     "Loss": f"{snapshot['ema_total_loss']:.6f}",
-                    "SoftDice": f"{snapshot['soft_dice_score']:.5f}",
+                    "SoftDice": f"{snapshot['soft_dice_score']:.5f}" if occupancy_active else "-",
+                    "Proj": f"{snapshot['projection_loss']:.5f}" if projection_active else "-",
                     "Alpha": f"{snapshot['alpha']:.1f}",
                     "QWeight": f"{quality_weight:.3f}",
                     "Bias": f"{snapshot['halfspace_bias']:.4f}",
@@ -1093,9 +1145,14 @@ def main():
         profile_mark("logging_rebase")
         if profile_this:
             print(f"[profile] iter={iteration} " + " ".join(f"{k}={v:.1f}ms" for k,v in phase_times.items())
-                  + f" blocks={pred_pkg['stats']['num_nonempty_blocks']} pairs={pred_pkg['stats']['num_block_assignments']} "
-                  f"pair_batches={pred_pkg['stats']['num_pair_batches']} backend={pred_pkg['stats']['occupancy_backend']}", flush=True)
+                  + f" blocks={render_stats['num_nonempty_blocks']} pairs={render_stats['num_block_assignments']} "
+                  f"pair_batches={render_stats['num_pair_batches']} backend={render_stats['occupancy_backend']}", flush=True)
 
+        if iteration in stage_ends:
+            torch.cuda.synchronize()
+            now = time.perf_counter()
+            stage_timings.append({"end_iteration": iteration, "seconds": now-stage_start})
+            stage_start = now
     torch.cuda.synchronize()
     iterations_sec = time.perf_counter() - iterations_start
     sampled_ms = {}
@@ -1152,6 +1209,10 @@ def main():
         "label_nifti": os.path.abspath(args.label_nifti),
         "label_value": int(args.label_value),
         "iterations": total_iterations,
+        "projection_weight": args.projection_weight,
+        "projection_only_steps": args.projection_only_steps,
+        "projection_until": args.projection_until,
+        "stage_timings": stage_timings,
         "snapshot_every": args.snapshot_every,
         "volume_shape_zyx": [int(v) for v in gt_mask_zyx.shape],
         "render_spacing_xyz": spacing_xyz.astype(np.float32).tolist(),
