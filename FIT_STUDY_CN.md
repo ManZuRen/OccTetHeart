@@ -1,0 +1,26 @@
+# 200 步受控对照
+
+在仓库根目录激活现有环境后运行。输出默认位于 /mnt/nas/PrivateSpace/limingxuan/z/OccTetHeart/outputs/occupancy_bench_时间戳，ROOT 可覆盖项目输出根。使用已有体素标注的规则网格，所有输入网格必须正向。未标注切片不能填零当成背景。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 OCC_SAMPLE_EVERY=5 python -m occtetheart.benchmark_occupancy --study projection_occ --cases tube thin_tube torus ellipsoid
+```
+
+省略 --cases 跑原六例。--study occupancy 只做纯占据。可加 --arms base200 packed200 选择子集。普通 --methods 保持原语义。所有组都只训练 NVP，种子 42，初始 LR 0.001，每 100 步 rebase（最后一步不重置），6³ 分块、16384 对/批、AABB 扩展 0、prob_union。Dice/L1 权重 1/0.5，联合组全程表面投影 0.1。Alpha 16/32/100、bias 0.05/0.025/0.005、质量权重 0.05/0.2/1 在 300 步的 100/200 或 200 步的 67/133 后切换。
+
+|组|参照|变化|
+|---|---|---|
+|base300|历史基线|重新计时，保留第 200 步网格|
+|base200|base300|缩短训练，阶段按比例压缩，只 rebase 一次|
+|packed200|base200|--active-block-loss，按活动块精确汇总全图目标|
+|roi200|packed200|--l1-union-margin 2，仅更改 L1 固定分母|
+|barrier200|packed200|--flip-mode log --flip-start .2 --lambda_relu_tet .001，替换原负体积项|
+|lr200|packed200|--nvp-tail-lr .0002，前 100 步保持 .001，之后余弦下降|
+|combined200|barrier200|再打开 lr200 调度，仍用全图分母|
+
+- 活动块沿用每步四面体包围盒分配和原始分块原点。只处理有候选的块，用 GT 总前景补足未触及的前景。边缘填充无贡献。省去训练时整幅预测图的写入和归约，不减少半空间查询次数。浮点求和顺序会改变。初始化和导出仍计算全图。仅支持 batched、full 和无需稠密预测图的投影。
+- roi200 的分母为初始网格与目标前景联合包围盒向各轴外扩 2 个采样间隔、裁到图像内后的体素数。分子包含全图误差，包括框外误占据。分母不随形变变化，相比原始 L1 强度乘以全图体素数/框内体素数。
+- 令 x=(V/V初始)/0.2。x≥1 无惩罚，0.01≤x<1 使用 -(1-x)² log(x)，更小处接切线，负体积仍有恢复梯度。所有单元惩罚取 L2 范数后乘 .001。参考体积跨 rebase 固定。借鉴 IPC 的截断对数形式，改用体积比、切线延拓及 L2 汇总属于本项目实验设计。很多单元同时压缩会增强惩罚，不保证不翻转。单独调用 fit 时需显式设置 --lambda_relu_tet .001 并关闭全局变换。
+- summary.csv 看全域 winding_dice、RR05、MR05、neg、zero、fp/fn、首次非法步 first_invalid_step（空表示未检测到）、优化时间及 ms_per_step。pre_step_peak_neg 是更新前峰值，最后一步另看 neg。trajectory.csv 对比 base300 的第 200 步和 base200 终点。aggregate.csv 只汇总各组均成功的案例。失败看 failures.csv。每例 commands.json 保存完整参数。不要把出现翻转的高 Dice 当作可用结果。
+
+参考 [GHDHeart 示例](https://github.com/Luo-Yihao/GHDHeart/blob/main/Demo/example.py)、[DOPH 稀疏提取](https://github.com/Luo-Yihao/DOPH/blob/main/doph_sparse_pipeline.py)、[IPC 障碍函数](https://phys-sim-book.github.io/boundary-treatments/distance-barrier-for-nonpenetration/dist_barrier_formulation.html)。

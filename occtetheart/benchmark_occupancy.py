@@ -35,6 +35,35 @@ def fit_command(case, out, meta, method, seed, lr, weight, snapshot, iterations=
     return cmd
 
 
+# Reference -> packed computation -> optional denominator change.
+# Compare barrier and LR independently against packed200, then in combination.
+STUDY = {
+    "base300": (300, False, False, False, False),
+    "base200": (200, False, False, False, False),
+    "packed200": (200, True, False, False, False),
+    "roi200": (200, True, True, False, False),
+    "barrier200": (200, True, False, True, False),
+    "lr200": (200, True, False, False, True),
+    "combined200": (200, True, False, True, True),
+}
+
+
+def study_command(case, out, meta, name, seed, lr, weight, snapshot, method):
+    steps, packed, roi, barrier, decay = STUDY[name]
+    cmd = fit_command(case, out, meta, method, seed, lr, weight, snapshot, steps)
+    cmd[cmd.index("--model-path")+1] = str(out/name)
+    cmd += ["--track-volumes"]
+    if packed:
+        cmd += ["--active-block-loss"]
+    if roi:
+        cmd += ["--l1-union-margin","2"]
+    if barrier:
+        cmd += ["--flip-mode","log","--flip-start","0.2","--lambda_relu_tet","0.001"]
+    if decay:
+        cmd += ["--nvp-tail-lr",str(lr*.2)]
+    return cmd
+
+
 def write_csv(path, rows):
     if not rows:
         return
@@ -74,6 +103,9 @@ def main():
                    help="Add an existing case containing source_local.msh, target.nii.gz, demo.json. Repeat for multiple.")
     p.add_argument("--out",type=Path)
     p.add_argument("--methods",nargs="+",choices=ALL_METHODS,default=METHODS)
+    p.add_argument("--study", choices=("projection_occ","occupancy"),
+                   help="Controlled 300/200 step study; fixed steps per arm.")
+    p.add_argument("--arms", nargs="+", choices=tuple(STUDY))
     p.add_argument("--iterations",type=int,default=300)
     p.add_argument("--inn-lr",type=float,default=.001)
     p.add_argument("--projection-weight",type=float,default=.1)
@@ -83,6 +115,14 @@ def main():
     p.add_argument("--eval-device",default="cuda")
     p.add_argument("--visualize",action="store_true")
     a=p.parse_args()
+    if a.arms and not a.study:
+        p.error("--arms requires --study")
+    if a.study:
+        if a.methods != METHODS or a.iterations != 300:
+            p.error("--study selects its own steps and methods")
+        a.methods = a.arms or list(STUDY)
+        if len(set(a.methods)) != len(a.methods):
+            p.error("Duplicate study arm")
     if (not all(math.isfinite(x) and x>0 for x in (a.inn_lr,a.projection_weight))
         or a.snapshot_every<0 or a.threads<1 or a.iterations<3):
         p.error("Invalid weights, snapshot interval or thread count")
@@ -100,7 +140,8 @@ def main():
         if folder.name in cases:
             p.error(f"Duplicate case name: {folder.name}")
         cases[folder.name]=folder
-    (out/"protocol.json").write_text(json.dumps(dict(methods=a.methods, nvp_steps=a.iterations,
+    (out/"protocol.json").write_text(json.dumps(dict(methods=a.methods, study=a.study,
+        nvp_steps={m:STUDY[m][0] for m in a.methods} if a.study else a.iterations,
         vvf_outer_iteration_cap=100, projection_weight=a.projection_weight, inn_lr=a.inn_lr,
         quality_weights=[.05,.2,1.], seed=a.seed, rebase_every=100,
         dice="full-volume voxel-center winding threshold .5, no smoothing",
@@ -138,6 +179,8 @@ def main():
                 neg=result["negative_signed_volume_count"],zero=result["zero_signed_volume_count"],
                 fp=result["false_positive_voxels"],fn=result["false_negative_voxels"],
                 optimizer_sec=optimizer_sec,process_sec=process_sec,
+                pre_step_peak_neg=profile.get("peak_neg"), first_invalid_step=profile.get("first_invalid"),
+                l1_denominator=profile.get("denominator"), ms_per_step=profile.get("ms_step"),
                 projection_ms=profile.get("projection"),occupancy_ms=profile.get("occupancy"),
                 backward_ms=profile.get("backward"),profile_active_fraction=profile.get("active_fraction"),
                 profile_matched_fraction=profile.get("matched_fraction"),
@@ -146,7 +189,9 @@ def main():
         rows.append(row("initial",0,initial))
         commands={}
         for method in a.methods:
-            if method=="vvf":
+            if a.study:
+                cmd=study_command(case,case_out,meta,method,a.seed,a.inn_lr,a.projection_weight,a.snapshot_every,a.study)
+            elif method=="vvf":
                 cmd=[sys.executable,"-m","occtetheart","volume-baseline","--case-dir",str(case),
                      "--output-dir",str(case_out/method),"--solver-iterations","100",
                      "--threads",str(a.threads),"--device",a.eval_device,"--no-visualize"]
@@ -155,6 +200,7 @@ def main():
             commands[method]=cmd
         (case_out/"commands.json").write_text(json.dumps(commands,indent=2))
         for method,cmd in commands.items():
+            steps = STUDY[method][0] if a.study else a.iterations
             run=case_out/method
             print(f"[case] {name} / {method}",flush=True)
             try:
@@ -170,11 +216,21 @@ def main():
                     soft=None
                     profile={}
                 else:
-                    s=validate_fit(run,method,a.projection_weight,a.inn_lr,a.iterations)
+                    s=validate_fit(run,a.study or method,a.projection_weight,a.inn_lr,steps)
                     opt=s["iterations_sec"]
-                    it=a.iterations
+                    it=steps
                     soft=s.get("hard_dice_score")
                     profile=dict(s.get("sampled_phase_ms",{}))
+                    if a.study:
+                        _, packed, roi, barrier, decay = STUDY[method]
+                        if (s["active_block_loss"] != packed or s["l1_union_margin"] != (2 if roi else None)
+                            or s["flip_mode"] != ("log" if barrier else "relu")
+                            or s["nvp_tail_lr"] != (a.inn_lr*.2 if decay else None)):
+                            raise RuntimeError("Wrong study settings")
+                        hist=[json.loads(line) for line in (run/"loss_history.jsonl").read_text().splitlines()][1:]
+                        profile.update(peak_neg=max(r["pre_step_neg"] for r in hist),
+                            first_invalid=next((r["iteration"]-1 for r in hist if r["pre_step_neg"] or r["pre_step_zero"]),None),
+                            denominator=s["fixed_l1_denominator"] or math.prod(gt.shape),ms_step=s["ms_per_step"])
                     if method=="profile_occ":
                         history=[json.loads(line) for line in (run/"loss_history.jsonl").read_text().splitlines()][1:]
                         profile["active_fraction"]=mean(r["projection_active_fraction"] for r in history)
@@ -182,12 +238,14 @@ def main():
                 pred,res=metrics(run/FINAL)
                 save_mask(run/"pred_mask_geometric.nii.gz",pred,ref)
                 (run/"geometric.json").write_text(json.dumps(res,indent=2))
+                if a.study and (res["negative_signed_volume_count"] or res["zero_signed_volume_count"]) and profile["first_invalid"] is None:
+                    profile["first_invalid"] = it
                 final=row(method,it,res,run,opt,seconds,soft,profile)
                 individual_curve=[row(method,0,initial,run)]
                 if method!="vvf":
                     for path in sorted((run/"trajectory").glob("iter_*.msh")):
                         step=int(path.stem.split("_")[-1])
-                        if step not in (0,a.iterations):
+                        if step not in (0,steps):
                             _,r=metrics(path)
                             individual_curve.append(row(method,step,r,run))
                 individual_curve.append(final)

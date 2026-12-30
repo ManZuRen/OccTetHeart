@@ -37,6 +37,7 @@ from occtetheart.geometry import (
 )
 from eval_tet_mesh import evaluate_tetra_mesh_quality
 from occtetheart.surface_projection import phase_flags
+from occtetheart.fit_controls import ActiveBlocks, signed_volumes, tail_lr, union_count, volume_barrier
 
 
 def parse_args():
@@ -158,6 +159,15 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--aligned-mesh-output", type=str, default=None, help="Optional path for the template-aligned mesh written before training.")
 
+    parser.add_argument("--active-block-loss", action="store_true",
+                        help="Reduce loss on occupied candidate tiles; keep all missed positives.")
+    parser.add_argument("--l1-union-margin", type=int, default=None,
+                        help="Normalize full L1 sum by fixed mesh+GT box with this voxel margin.")
+    parser.add_argument("--track-volumes", action="store_true")
+    parser.add_argument("--flip-mode", choices=("relu","log"), default="relu")
+    parser.add_argument("--flip-start", type=float, default=.2, help="Activation ratio V/V_initial.")
+    parser.add_argument("--nvp-tail-lr", type=float, default=None,
+                        help="Hold initial LR for half the fit, then cosine decay to this LR.")
     pipe = PipelineParams(parser)
     opt = OptimizationParams(parser)
     args = parser.parse_args()
@@ -357,14 +367,25 @@ def _global_transform_lrs(optimizer: torch.optim.Optimizer) -> dict:
     }
 
 
-def _tet_regularizers(vertices, cells, opt, quality_weight, zero):
+def _tet_regularizers(vertices, cells, opt, quality_weight, zero, reference=None, flip_start=.2, diagnostics=None):
     """Same signed triple product for inversion and RMS edge quality."""
-    if opt.lambda_relu_tet <= 0 and quality_weight <= 0:
+    if opt.lambda_relu_tet <= 0 and quality_weight <= 0 and diagnostics is None:
         return zero, zero
     a, b, c, d = vertices[cells].unbind(1)
     ab, ac, ad = b-a, c-a, d-a
     signed = (torch.cross(ab, ac, dim=1) * ad).sum(1) / 6.0
-    inversion = opt.lambda_relu_tet * torch.relu(-signed).mean() if opt.lambda_relu_tet > 0 else zero
+    if diagnostics is not None:
+        v = signed.detach()
+        diagnostics.update(pre_step_neg=(v<0).sum(), pre_step_zero=(v==0).sum(),
+                           pre_step_min_volume=v.amin())
+    if reference is not None:
+        ratio = signed/reference
+        if diagnostics is not None:
+            diagnostics.update(min_volume_ratio=ratio.detach().amin(),
+                               barrier_active=(ratio.detach()<flip_start).sum())
+        inversion = opt.lambda_relu_tet * volume_barrier(ratio, flip_start)
+    else:
+        inversion = opt.lambda_relu_tet * torch.relu(-signed).mean() if opt.lambda_relu_tet > 0 else zero
     if quality_weight <= 0:
         return inversion, zero
     # Keep the original signed numerator, epsilon and RMS normalization.
@@ -475,7 +496,7 @@ def _prepare_training_mesh(args, model_path: str) -> tuple[str, bool, Optional[d
     return str(out_msh), not args.mesh_is_local, summary
 
 
-def _forward_soft_volume_occ(args, tets, volume_shape_zyx, spacing_xyz, grid_origin_xyz, global_transform=None, vertices=None):
+def _forward_soft_volume_occ(args, tets, volume_shape_zyx, spacing_xyz, grid_origin_xyz, global_transform=None, vertices=None, active_only=False):
     lod = tets.current_lod_depth
     if vertices is None:
         vertices = tets.get_vertices(lod)
@@ -483,6 +504,7 @@ def _forward_soft_volume_occ(args, tets, volume_shape_zyx, spacing_xyz, grid_ori
         vertices = global_transform(vertices)
     return render_occ_volume_from_tetrahedra(
         vertices=vertices,
+        active_only=active_only,
         cells=tets.get_cells(lod),
         opacities=tets.get_opacities(lod) if args.multiply_opacity else None,
         volume_shape_zyx=volume_shape_zyx,
@@ -671,6 +693,15 @@ def main():
     torch.cuda.synchronize()
     if not np.isfinite(args.target_rescale) or args.target_rescale <= 0:
         raise ValueError("--target-rescale must be finite and positive.")
+    if args.active_block_loss and (args.loss_roi_z_mode != "full" or args.occupancy_backend != "batched"
+                                   or args.projection_kind == "occupancy-profile"):
+        raise ValueError("Active loss requires full grid, batched backend and no profile sampling.")
+    if args.l1_union_margin is not None and (not args.active_block_loss or args.l1_union_margin < 0):
+        raise ValueError("L1 union margin needs active blocks and nonnegative margin.")
+    if args.flip_mode == "log" and not (0 < args.flip_start <= 1 and 0 < opt.lambda_relu_tet < float("inf")):
+        raise ValueError("Invalid log barrier threshold or weight.")
+    if args.nvp_tail_lr is not None and not (0 < args.nvp_tail_lr <= opt.inn_lr_init < float("inf")):
+        raise ValueError("Expected 0 < tail LR <= initial LR.")
     if args.tetra_chunk_size <= 0:
         raise ValueError("--tetra-chunk-size must be positive.")
     if min(args.block_size) <= 0:
@@ -771,6 +802,18 @@ def main():
         optimizable_rotation=False,
     )
     tets.create_from_tetra(training_tetra, spatial_lr_scale=1.0, low_scale_init=False)
+    reference = None
+    if args.flip_mode == "log":
+        if args.optimize_global_transform:
+            raise ValueError("Relative volume mode currently requires --no-optimize-global-transform")
+        reference = signed_volumes(tets._xyz.detach(), tets.level_cells[0])
+        if not (torch.isfinite(reference) & (reference > 0)).all():
+            raise ValueError("Relative barrier requires valid, positive initial tetrahedra")
+    denominator = gt_occ.numel()
+    if args.l1_union_margin is not None:
+        denominator = union_count(training_tetra.vertices, roi_info["full_origin_xyz"], spacing_xyz,
+                                  gt_mask_zyx.shape, gt_mask_zyx, args.l1_union_margin)
+    active = ActiveBlocks(gt_occ, args.block_size, denominator) if args.active_block_loss else None
     tets.setup_model(pipe)
     tets.training_setup(opt)
     active_deformation_mode = "vertex" if args.projection_vertex_steps else args.deformation_mode
@@ -859,6 +902,9 @@ def main():
         )
         init_pred_occ = init_pred_pkg["render"]
         init_dice_loss, init_l1_loss, init_occ_loss = _compute_occ_losses(init_pred_occ, gt_occ, args)
+        if args.l1_union_margin is not None:
+            init_l1_loss = (init_pred_occ-gt_occ).abs().sum()/denominator
+            init_occ_loss = args.lambda_volume_dice*init_dice_loss + args.lambda_volume_l1*init_l1_loss
         init_eval_pkg = _forward_soft_volume_occ(
             final_hard_dice_args,
             tets,
@@ -870,7 +916,9 @@ def main():
         init_hard_dice_score_roi = _hard_dice_from_occ(init_eval_pkg["render"], gt_occ, args.binary_thresh)
         del init_eval_pkg
         init_full_volume_hard_dice_score = None
-        if args.save_final_volume:
+        if args.save_final_volume and args.loss_roi_z_mode == "full":
+            init_full_volume_hard_dice_score = init_hard_dice_score_roi
+        elif args.save_final_volume:
             init_gt_occ_full = torch.from_numpy(gt_mask_zyx).cuda().unsqueeze(0)
             init_full_pred_pkg = _forward_soft_volume_occ(
                 final_hard_dice_args,
@@ -923,6 +971,7 @@ def main():
             f"tets={init_snapshot['num_active_tetrahedra']}"
         )
 
+    del init_pred_pkg, init_pred_occ
     progress_bar = tqdm(range(1, total_iterations + 1), desc="Soft volume rebase training")
     training_loop_start_time = time.perf_counter()
 
@@ -969,6 +1018,10 @@ def main():
                 phase_times[name] = (now - phase_start) * 1000
                 phase_start = now
         tets.update_learning_rate(iteration)
+        if args.nvp_tail_lr is not None:
+            for group in tets.optimizer.param_groups:
+                if group["name"] == "inn_network":
+                    group["lr"] = tail_lr(opt.inn_lr_init, args.nvp_tail_lr, iteration, total_iterations)
         tets.alpha_ratio = 1.0
         train_render_args = _scheduled_train_render_args(args, iteration, total_iterations)
 
@@ -997,7 +1050,7 @@ def main():
                 voxel_spacing,
                 roi_origin,
                 global_transform=global_transform,
-                vertices=render_vertices,
+                vertices=render_vertices, active_only=active is not None,
             )
             if pred_pkg["stats"]["num_active_tetrahedra"] == 0:
                 raise RuntimeError("No tetrahedra in the training ROI. Check alignment, units and mesh coordinates.")
@@ -1009,7 +1062,10 @@ def main():
                                 checkpoint_pair_batches=False, occupancy_backend="skipped")
         profile_mark("occupancy")
         if occupancy_active:
-            dice_loss, l1_loss, occ_loss = _compute_occ_losses(pred_occ, gt_occ, args)
+            if active is not None:
+                dice_loss, l1_loss, occ_loss = active.losses(pred_occ, pred_pkg["block_ids"], args)
+            else:
+                dice_loss, l1_loss, occ_loss = _compute_occ_losses(pred_occ, gt_occ, args)
         else:
             dice_loss = l1_loss = occ_loss = zero
         profile_mark("dice_l1")
@@ -1025,7 +1081,9 @@ def main():
         projection_loss = args.projection_weight * projection_raw
         profile_mark("projection")
         quality_weight = _scheduled_quality_weight(args, opt, iteration, total_iterations)
-        reg_loss, quality_loss = _tet_regularizers(root_vertices, tets.level_cells[0], opt, quality_weight, zero)
+        volume_stats = {} if args.track_volumes else None
+        reg_loss, quality_loss = _tet_regularizers(root_vertices, tets.level_cells[0], opt,
+                                                   quality_weight, zero, reference, args.flip_start, volume_stats)
         profile_mark("tet_quality_flip")
 
         surface_smooth_weight = float(opt.lambda_surface_smooth) * (1.0 + 5.0*float(iteration) / float(total_iterations))
@@ -1077,6 +1135,8 @@ def main():
                            surface_dihedral_loss=surface_dihedral_loss, reg_loss=reg_loss, global_reg_loss=global_reg_loss,
                            projection_loss=projection_loss, projection_raw_loss=projection_raw)
             metrics.update(projection_stats)
+            if volume_stats is not None:
+                metrics.update(volume_stats)
             values = dict(zip(metrics, torch.stack([v.reshape(()) for v in metrics.values()]).tolist()))
             soft_dice_score = 1.0 - values["dice_loss"] if occupancy_active else None
             if not occupancy_active:
@@ -1353,6 +1413,12 @@ def main():
         "quality_schedule": args.quality_schedule,
         "quality_ramp_start": args.quality_ramp_start,
         "lambda_relu_tet": float(opt.lambda_relu_tet),
+        "flip_mode": args.flip_mode,
+        "flip_start": args.flip_start,
+        "active_block_loss": args.active_block_loss,
+        "l1_union_margin": args.l1_union_margin,
+        "fixed_l1_denominator": denominator if active is not None else None,
+        "nvp_tail_lr": args.nvp_tail_lr,
         "inn_lr_init": float(opt.inn_lr_init),
         "position_lr_init": float(opt.position_lr_init),
         "proj_type": pipe.proj_type,
@@ -1387,16 +1453,19 @@ def main():
     summary.update(cuda_memory_summary)
 
     if args.save_final_volume:
-        gt_occ_full = torch.from_numpy(gt_mask_zyx).cuda().unsqueeze(0)
-        with torch.no_grad():
-            final_pred_pkg = _forward_soft_volume_occ(
-                final_hard_dice_args,
-                tets,
-                gt_mask_zyx.shape,
-                spacing_xyz,
-                roi_info["full_origin_xyz"],
-                global_transform=global_transform,
-            )
+        if args.loss_roi_z_mode == "full":
+            gt_occ_full, final_pred_pkg = gt_occ, final_roi_pred_pkg
+        else:
+            gt_occ_full = torch.from_numpy(gt_mask_zyx).cuda().unsqueeze(0)
+            with torch.no_grad():
+                final_pred_pkg = _forward_soft_volume_occ(
+                    final_hard_dice_args,
+                    tets,
+                    gt_mask_zyx.shape,
+                    spacing_xyz,
+                    roi_info["full_origin_xyz"],
+                    global_transform=global_transform,
+                )
         final_outputs = _save_final_volume_outputs(
             model_path,
             volume,
