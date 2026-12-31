@@ -203,7 +203,7 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/run_surface_comparison.sh
 
 脚本将固定版本原仓库独立克隆至 $ROOT/third_party，复用当前环境，仅安装缺少的依赖。GHDHeart 直接运行官方 `GHD_Cardiac.fitting2target`：36个形变基、500步、学习率0.005、原生正负采样（2000/6000）、距离加权Dice、Laplacian/厚度损失及官方CPD。合成案例只替换心脏解剖坐标系为公共输入坐标，不改官方优化逻辑。DOPH 官方仓库的形变拟合指向 GHDHeart，不另造一个拟合优化器。输出为表面网格，不报告四面体质量。依赖安装中 OCC_INSECURE_SSL=1 仅本次脚本放行指定源的证书检查（优先配置可信CA）。
 
-单例脚本默认创建 tube，运行 OccTetHeart 和 GHDHeart/DOPH，保存输出及视频、comparison.json，且可用 CASE_DIR 重用已有案例。GHD 默认为官方500步，其他参数见 [FIT_STUDY_CN.md](FIT_STUDY_CN.md)。六例完整对照使用 `CUDA_VISIBLE_DEVICES=0 bash scripts/run_fourway_comparison.sh`，采用统一原体素中心绕数Dice，分开记录GHD基构建、CPD、拟合与整个过程时间。仅本地测试配置/数据处理与评测，完整官方训练需要在服务器CUDA环境运行。
+单例脚本默认创建 tube，运行 OccTetHeart 和 GHDHeart/DOPH，保存输出及视频、comparison.json，且可用 CASE_DIR 重用已有案例。单例入口 GHD 默认200步（官方示例500步，其他原生配置不变），其他参数见 [FIT_STUDY_CN.md](FIT_STUDY_CN.md)。六例完整对照使用 `CUDA_VISIBLE_DEVICES=0 bash scripts/run_fourway_comparison.sh`，采用统一原体素中心绕数Dice，分开记录GHD基构建、CPD、拟合与整个过程时间。仅本地测试配置/数据处理与评测，完整官方训练需要在服务器CUDA环境运行。
 
 速度排查：`OCC_PROFILE_STEPS=5 CUDA_VISIBLE_DEVICES=0 bash scripts/run_surface_comparison.sh` 记录首五轮 deform / occupancy / regularizers / backward_adam / mesh_snapshot / logging_rebase 耗时（同步 GPU 会有额外开销），以及表面对照优化与精确几何评估/快照的分离时间。训练内所有几何 loss 复用同一 NVP 前向图，录像依然保留独立的真实更新后网格。XYZ 与形变编码不进入 Adam（XYZ 只在 rebase 时写回，不受梯度优化）；全局变换默认启用，可通过 --no-optimize-global-transform 关闭。
 

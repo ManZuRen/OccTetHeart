@@ -8,7 +8,7 @@ OCC_PY="${OCC_PY:-python}"
 SURFACE_PY="${SURFACE_PY:-$OCC_PY}"
 ITERATIONS="${ITERATIONS:-300}"
 SNAPSHOT="${SNAPSHOT_EVERY:-1}"
-GHD_ITERATIONS="${GHD_ITERATIONS:-500}"
+GHD_ITERATIONS="${GHD_ITERATIONS:-200}"
 OUT="${OUT:-$ROOT/outputs/compare_$(date +%Y%m%d_%H%M%S)}"
 CASE_DIR="${CASE_DIR:-$OUT/case}"
 command -v "$SURFACE_PY" >/dev/null || { echo 'Run scripts/setup_surface_baselines.sh first'; exit 1; }
@@ -56,6 +56,8 @@ for name,path in [('OccTetHeart',run),('GHDHeart/DOPH',out/'ghd')]:
     results[name]=dict(run=str(path),initial_dice=trajectory[0]['geometric_dice'],
         final_dice=trajectory[-1]['geometric_dice'],best_dice=max(x['geometric_dice'] for x in trajectory),
         optimization_time_sec=s.get('optimizer_wall_time_sec',s.get('training_loop_wall_time_sec')),
+        basis_sec=s.get('basis_sec'), registration_sec=s.get('registration_sec'),
+        fit_sec=s.get('fit_wall_time_sec',s.get('training_loop_wall_time_sec')),
         output_type='tetrahedral' if name=='OccTetHeart' else 'surface_only',
         video=str(path/'optimization.mp4'))
 (out/'comparison.json').write_text(json.dumps(results,indent=2))

@@ -11,7 +11,7 @@ export VVF_ROOT="${VVF_ROOT:-$ROOT/third_party/vvf}"
 OCC_PY="${OCC_PY:-python}"
 export SURFACE_PY="${SURFACE_PY:-$OCC_PY}"
 CMAKE="${CMAKE:-cmake}"
-OUT="${OUT:-$ROOT/outputs/official_tile8_$(date +%Y%m%d_%H%M%S)}"
+OUT="${OUT:-$ROOT/outputs/official_tile8_v2_$(date +%Y%m%d_%H%M%S)}"
 mkdir -p "$ROOT/outputs" "$TORCH_EXTENSIONS_DIR"
 command -v ffmpeg >/dev/null || { echo 'ffmpeg is required for MP4 videos'; exit 1; }
 "$SURFACE_PY" -c 'import torch; from pytorch3d import _C; import torch_scatter; assert torch.cuda.is_available()'

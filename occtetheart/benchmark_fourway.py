@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -15,10 +16,17 @@ from occtetheart.benchmark_occupancy import study_command, validate_fit
 from occtetheart.benchmark_vvf_refine import FINAL, run_command, checked_mesh, check_target
 
 METHODS = ("occtetheart", "ghd", "vvf")
+DEFAULT_NVP_LR = .0005
+DEFAULT_GHD_STEPS = 200
+DEFAULT_VVF_STEPS = 50
 
 
-def commands(case, out, meta, snapshot, surface_steps, surface_root, surface_python, threads, device):
-    ours = study_command(case, out, meta, FAST_V1_ARM, 42, .001, .1, snapshot, "projection_occ")
+def commands(case, out, meta, snapshot, surface_steps, surface_root, surface_python, threads, device,
+             inn_lr=DEFAULT_NVP_LR, vvf_steps=DEFAULT_VVF_STEPS):
+    ours = study_command(case, out, meta, FAST_V1_ARM, 42, inn_lr, .1, snapshot, "projection_occ")
+    # Explicitly disable the independent affine branch; keep the original preset immutable.
+    if "--no-optimize-global-transform" not in ours:
+        ours += ["--no-optimize-global-transform"]
     ours[ours.index("--model-path")+1] = str(out/"occtetheart")
     i = ours.index("--block-size")
     ours[i+1:i+4] = ["8"]*3
@@ -31,9 +39,56 @@ def commands(case, out, meta, snapshot, surface_steps, surface_root, surface_pyt
                           "--device", device, "--seed", "42"]
     result["vvf"] = [sys.executable, "-m", "occtetheart", "volume-baseline",
                      "--case-dir", str(case), "--output-dir", str(out/"vvf"),
-                     "--solver-iterations", "100", "--threads", str(threads),
+                     "--solver-iterations", str(vvf_steps), "--threads", str(threads),
                      "--device", device, "--trajectory", "--no-visualize"]
     return result
+
+
+def matches_volume_protocol(summary, method, inn_lr, vvf_steps):
+    """Do not reuse completed runs with the old LR or iteration budget."""
+    if method == "occtetheart":
+        return (summary.get("preset") == FAST_V1
+                and summary.get("block_size_zyx") == [8]*3
+                and summary.get("iterations") == 200
+                and summary.get("optimize_global_transform") is False
+                and summary.get("optimizer_groups") == ["inn_network"]
+                and math.isclose(summary.get("inn_lr_init", -1), inn_lr)
+                and math.isclose(summary.get("nvp_tail_lr") or -1, inn_lr*.2)
+                and summary.get("occupancy_backend") == "cuda_fused"
+                and not summary.get("graph_nvp"))
+    return (summary.get("solver_iteration_cap") == vvf_steps
+            and summary.get("connectivity_preserved") is True)
+
+
+def motion_metrics(source, fitted, scale):
+    """Separate mean vertex displacement from residual deformation (all vertices)."""
+    import numpy as np
+    source, fitted = np.asarray(source), np.asarray(fitted)
+    d = fitted - source
+    mean_delta = d.mean(axis=0)
+    diag = float(np.linalg.norm(np.ptp(source,axis=0)))
+    if diag <= 0 or scale <= 0:
+        raise ValueError("Invalid source extent or coordinate scale")
+    mean_norm = float(np.linalg.norm(mean_delta))
+    return dict(centroid_dx_mm=float(mean_delta[0]/scale),
+                centroid_dy_mm=float(mean_delta[1]/scale),
+                centroid_dz_mm=float(mean_delta[2]/scale),
+                centroid_shift_mm=mean_norm/scale,
+                centroid_shift_over_source_diag=mean_norm/diag,
+                residual_rms_mm=float(np.sqrt(np.mean(np.sum((d-mean_delta)**2,axis=1)))/scale),
+                max_vertex_displacement_mm=float(np.linalg.norm(d,axis=1).max()/scale))
+
+
+def motion_history(run, original, scale):
+    paths=sorted((run/"trajectory").glob("iter_*.msh"))
+    if not paths:
+        raise RuntimeError("Missing NVP mesh snapshots")
+    rows=[]
+    for path in paths:
+        mesh=checked_mesh(path,original)
+        rows.append(dict(iteration=int(path.stem.split("_")[-1]),
+                         **motion_metrics(original.points,mesh.points,scale)))
+    return rows
 
 
 def write_csv(path, rows):
@@ -72,7 +127,9 @@ def main():
     p.add_argument("--cases", nargs="+", choices=BENCHMARK_CASES, default=list(BENCHMARK_CASES))
     p.add_argument("--cases-root", type=Path, help="Reuse previously generated identical case directories")
     p.add_argument("--snapshot-every", type=int, default=5)
-    p.add_argument("--surface-iterations", type=int, default=500)
+    p.add_argument("--surface-iterations", type=int, default=DEFAULT_GHD_STEPS)
+    p.add_argument("--vvf-iterations", type=int, default=DEFAULT_VVF_STEPS)
+    p.add_argument("--inn-lr", type=float, default=DEFAULT_NVP_LR)
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--surface-python", default=os.getenv("SURFACE_PY", sys.executable))
@@ -81,7 +138,7 @@ def main():
     p.add_argument("--resume", action="store_true")
     p.add_argument("--reuse-volume-from", type=Path, help="Copy completed OccTetHeart/VVF runs from a previous comparison; never reuse old surface fits.")
     a = p.parse_args()
-    if min(a.snapshot_every,a.surface_iterations,a.threads) < 1 or len(set(a.cases)) != len(a.cases):
+    if min(a.snapshot_every,a.surface_iterations,a.vvf_iterations,a.threads) < 1 or not (0 < a.inn_lr < float("inf")) or len(set(a.cases)) != len(a.cases):
         p.error("Invalid snapshot interval, iterations, threads or duplicate cases")
     import meshio
     import numpy as np
@@ -96,9 +153,10 @@ def main():
     reuse = a.reuse_volume_from.resolve() if a.reuse_volume_from else None
     if reuse == out:
         p.error("Reuse source must be a different output directory")
-    protocol = dict(version="official-ghd-v1",reuse_volume_from=str(reuse) if reuse else None,cases={k:str(v) for k,v in cases.items()}, methods=list(METHODS),
+    protocol = dict(version="official-ghd-v2",reuse_volume_from=str(reuse) if reuse else None,cases={k:str(v) for k,v in cases.items()}, methods=list(METHODS),
                     preset=FAST_V1, block_size=[8]*3, seed=42, occ_iterations=200,
-                    surface_iterations=a.surface_iterations, vvf_iteration_cap=100,
+                    surface_iterations=a.surface_iterations, vvf_iteration_cap=a.vvf_iterations,
+                    inn_lr=a.inn_lr,nvp_tail_lr=a.inn_lr*.2,optimize_global_transform=False,
                     snapshot_every=a.snapshot_every, threads=a.threads, device=a.device,
                     surface_python=a.surface_python, surface_root=str(a.surface_root.resolve()),
                     sample_every=os.getenv("OCC_SAMPLE_EVERY","0"),
@@ -137,7 +195,7 @@ def main():
                 run=str(run or ""),video=str(run/"optimization.mp4") if run else "")
         rows.append(row("initial",initial,0))
         cmds = commands(case,case_out,meta,a.snapshot_every,a.surface_iterations,
-                        a.surface_root.resolve(),a.surface_python,a.threads,a.device)
+                        a.surface_root.resolve(),a.surface_python,a.threads,a.device,a.inn_lr,a.vvf_iterations)
         atomic_json(case_out/"commands.json",cmds)
         for method, cmd in cmds.items():
             run = case_out/method
@@ -146,7 +204,8 @@ def main():
             try:
                 if reuse and method!="ghd" and not run.exists():
                     old = reuse/"runs"/name/method
-                    if (old/"fit_process.json").is_file() and (old/"training_summary.json").is_file():
+                    if ((old/"fit_process.json").is_file() and (old/"training_summary.json").is_file()
+                        and matches_volume_protocol(json.loads((old/"training_summary.json").read_text()),method,a.inn_lr,a.vvf_iterations)):
                         checked_mesh(old/"tetra_initial_local.msh",original,same_points=True)
                         check_target(old/"gt_mask.nii.gz",ref,gt)
                         checked_mesh(old/FINAL,original)
@@ -189,14 +248,13 @@ def main():
                         pred,metrics = evaluate(fitted.points,tets_of(fitted),ref,scale,gt,a.device)
                         write_obj(run/"final.obj",*surface(fitted))
                         if method=="occtetheart":
-                            validate_fit(run,"projection_occ",.1,.001,200,"cuda")
-                            if (s["preset"]!=FAST_V1 or s["block_size_zyx"]!=[8]*3 or
-                                    s["occupancy_backend"]!="cuda_fused" or s["graph_nvp"]):
+                            validate_fit(run,"projection_occ",.1,a.inn_lr,200,"cuda")
+                            if not matches_volume_protocol(s,method,a.inn_lr,a.vvf_iterations):
                                 raise RuntimeError("Unexpected OccTetHeart preset or block size")
                             steps,opt=200,s["iterations_sec"]
                             timing="training loop; includes rebase and mesh snapshots"
                         else:
-                            if s["solver_iteration_cap"]!=100 or not s["connectivity_preserved"]:
+                            if not matches_volume_protocol(s,method,a.inn_lr,a.vvf_iterations):
                                 raise RuntimeError("Unexpected VVF settings")
                             steps,opt=s["logged_outer_iterations"],s["optimizer_wall_time_sec"]
                             timing=s["optimizer_timing_scope"]
@@ -209,6 +267,8 @@ def main():
                 rows.append(record)
                 write_csv(out/"summary.csv",rows)
                 print(f"[result] {name}/{method}: Dice={record['winding_dice']:.6f}, sec={record['optimizer_sec']:.3f}",flush=True)
+                if method=="occtetheart":
+                    write_csv(run/"nvp_motion.csv",motion_history(run,original,scale))
                 video_done=run/"video_done.json"
                 if not video_done.is_file() or not (run/"optimization.mp4").is_file():
                     run_command([sys.executable,"-m","occtetheart","video","--run-dir",str(run),
@@ -242,7 +302,9 @@ def main():
                 mean_RR05=mean(r["RR05"] for r in rr) if rr[0]["RR05"] is not None else None,
                 mean_MR05=mean(r["MR05"] for r in rr) if rr[0]["MR05"] is not None else None,
                 cases_with_invalid=sum(bool(r["neg"] or r["zero"]) for r in rr) if rr[0]["neg"] is not None else None,
-                mean_optimizer_sec=mean(r["optimizer_sec"] for r in rr)))
+                mean_optimizer_sec=mean(r["optimizer_sec"] for r in rr),
+                mean_fit_sec=mean(r["fit_sec"] for r in rr),
+                mean_process_sec=mean(r["process_sec"] for r in rr)))
     write_csv(out/"summary.csv",rows)
     write_csv(out/"aggregate.csv",aggregate)
     write_csv(out/"trajectory.csv",curves)
