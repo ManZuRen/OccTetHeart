@@ -189,15 +189,15 @@ def _parallel_block_values(
     reduction = {"sum": "sum", "sum_clip": "sum", "max": "max", "bin": "max",
                  "prob_union": "prod"}[mode]
 
-    def reduce_pairs(orig, normals, scales, pair_origins, counts, opacity):
+    def reduce_pairs(orig, normals, scales, pair_origins, counts, opacity, owner=None):
         # (x-o)·n = (x-block_origin)·n + (block_origin-o)·n.
         # GEMM avoids allocating [pairs, voxels, 4, 3], and evaluates all
         # candidate pairs in this batch together.
         intercept = ((pair_origins[:, None, :] - orig) * normals).sum(-1)
-        if backend == "cuda_fused":
+        if backend in ("cuda_fused","cuda_tile"):
             from occtetheart.cuda_occupancy import product
             rows = torch.cat((normals, intercept.unsqueeze(-1), scales), -1).reshape(-1, 20)
-            return product(rows, relative, counts, alpha, bias, fused=True)
+            return product(rows, relative, counts, alpha, bias, fused=True, owner=owner)
         signed = linear(relative, normals.reshape(-1, 3)).reshape(
             tile_points, -1, 4).permute(1, 0, 2)
         h = (signed + intercept[:, None, :]) / scales[:, None, :, 0]
@@ -213,16 +213,20 @@ def _parallel_block_values(
 
     # Save only small geometry/segment metadata for large renders; recompute
     # pair occupancy during backward instead of saving all pair-voxel tensors.
-    use_checkpoint = backend != "cuda_fused" and torch.is_grad_enabled() and num_pairs * tile_points > _CHECKPOINT_PAIR_VOXELS
+    use_checkpoint = backend not in ("cuda_fused","cuda_tile") and torch.is_grad_enabled() and num_pairs * tile_points > _CHECKPOINT_PAIR_VOXELS
     partial_ids, partial_values = [], []
     for start in range(0, num_pairs, pair_batch_size):
         ids = sorted_tetra_ids[start:start + pair_batch_size]
         bids = sorted_block_ids[start:start + pair_batch_size]
         xyz = torch.stack((bids % gx, (bids // gx) % gy, bids // (gx * gy)), dim=-1)
         pair_origins = origin + xyz.to(dtype) * block_size_xyz * spacing
-        block_ids, counts = torch.unique_consecutive(bids, return_counts=True)
+        owner = None
+        if backend == "cuda_tile":
+            block_ids, owner, counts = torch.unique_consecutive(bids, return_inverse=True, return_counts=True)
+        else:
+            block_ids, counts = torch.unique_consecutive(bids, return_counts=True)
         arguments = (face_origins[ids], inward_normals[ids], face_scale[ids], pair_origins,
-                     counts, None if opacities is None else opacities[ids])
+                     counts, None if opacities is None else opacities[ids], owner)
         if use_checkpoint:
             values = checkpoint(reduce_pairs, *arguments, use_reentrant=False, preserve_rng_state=False)
         else:
@@ -291,9 +295,9 @@ def render_occ_volume_from_tetrahedra(
         raise ValueError("cells must have shape [T, 4].")
     if tetra_chunk_size <= 0:
         raise ValueError("tetra_chunk_size must be positive.")
-    if occupancy_backend not in {"batched", "serial", "cuda_prod", "cuda_fused"}:
+    if occupancy_backend not in {"batched", "serial", "cuda_prod", "cuda_fused", "cuda_tile"}:
         raise ValueError(f"Unknown occupancy backend {occupancy_backend}")
-    if occupancy_backend in {"cuda_prod", "cuda_fused"}:
+    if occupancy_backend in {"cuda_prod", "cuda_fused", "cuda_tile"}:
         if not vertices.is_cuda or vertices.dtype != torch.float32 or mode != "prob_union" or multiply_opacity:
             raise ValueError("CUDA occupancy needs CUDA float32, prob_union and no opacity multiplier")
     if mode not in {"sum","sum_clip","max","bin","prob_union"}:
@@ -329,16 +333,20 @@ def render_occ_volume_from_tetrahedra(
     bbox_max_idx_xyz = torch.minimum(bbox_max_idx_xyz, (size_xyz - 1).unsqueeze(0))
 
     active_mask = torch.all(bbox_min_idx_xyz <= bbox_max_idx_xyz, dim=1)
-    selected_indices = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
-    if active_only and selected_indices.numel() == 0:
+    # Packed training does not need visibility indices. Keep the original
+    # tetrahedron order and assign zero pairs to cells outside the volume.
+    compact = active_only and occupancy_backend == "cuda_tile"
+    selected_indices = (torch.empty(0, device=device, dtype=torch.long) if compact else
+                        torch.nonzero(active_mask, as_tuple=False).squeeze(-1))
+    if active_only and not compact and selected_indices.numel() == 0:
         return {"render": vertices.new_zeros((0,block_size_z*block_size_y*block_size_x)),
                 "block_ids": selected_indices, "stats": {"num_active_tetrahedra": 0,
                 "num_nonempty_blocks": 0, "num_block_assignments": 0, "pair_voxels": 0,
                 "num_pair_batches": 0, "checkpoint_pair_batches": False}}
-    if occupancy_backend == "serial" or selected_indices.numel() == 0:
+    if occupancy_backend == "serial" or (not compact and selected_indices.numel() == 0):
         volume = vertices.new_zeros(tuple(map(int, volume_shape_zyx)))
 
-    if selected_indices.numel() == 0:
+    if not compact and selected_indices.numel() == 0:
         visibility = torch.zeros((cells.shape[0],), dtype=torch.bool, device=device)
         return {
             "render": volume.unsqueeze(0),
@@ -359,24 +367,38 @@ def render_occ_volume_from_tetrahedra(
             },
         }
 
-    active_bbox_min = bbox_min_idx_xyz[selected_indices]
-    active_bbox_max = bbox_max_idx_xyz[selected_indices]
-    active_face_origins = face_origins[selected_indices]
-    active_inward_normals = inward_normals[selected_indices]
-    active_face_scale = face_scale[selected_indices]
-    active_opacities = opacities[selected_indices] if opacities is not None else None
+    index = slice(None) if compact else selected_indices
+    active_bbox_min = bbox_min_idx_xyz[index]
+    active_bbox_max = bbox_max_idx_xyz[index]
+    active_face_origins = face_origins[index]
+    active_inward_normals = inward_normals[index]
+    active_face_scale = face_scale[index]
+    active_opacities = opacities[index] if opacities is not None else None
 
     block_min_xyz = torch.div(active_bbox_min, block_size_xyz, rounding_mode="floor")
     block_max_xyz = torch.div(active_bbox_max, block_size_xyz, rounding_mode="floor")
     block_span_xyz = block_max_xyz - block_min_xyz + 1
     block_count_per_tetra = torch.prod(block_span_xyz, dim=1)
 
+    active_count = selected_indices.numel()
+    if compact:
+        block_count_per_tetra = block_count_per_tetra.masked_fill(~active_mask, 0)
+        total_pairs, active_count = torch.stack((block_count_per_tetra.sum(),active_mask.sum())).tolist()
+        if not total_pairs:
+            return {"render": vertices.new_zeros((0,block_size_z*block_size_y*block_size_x)),
+                    "block_ids": selected_indices, "stats": {"num_active_tetrahedra": 0,
+                    "num_nonempty_blocks": 0, "num_block_assignments": 0, "pair_voxels": 0,
+                    "num_pair_batches": 0, "checkpoint_pair_batches": False}}
+    else:
+        total_pairs = int(block_count_per_tetra.sum().item())
     pair_offsets = torch.cumsum(block_count_per_tetra, dim=0) - block_count_per_tetra
-    total_pairs = int(block_count_per_tetra.sum().item())
-    pair_tetra_ids = torch.repeat_interleave(
-        torch.arange(selected_indices.shape[0], device=device, dtype=torch.long),
-        block_count_per_tetra, output_size=total_pairs,
-    )
+    if compact:
+        pair_tetra_ids = torch.repeat_interleave(block_count_per_tetra, output_size=total_pairs)
+    else:
+        pair_tetra_ids = torch.repeat_interleave(
+            torch.arange(selected_indices.shape[0], device=device, dtype=torch.long),
+            block_count_per_tetra, output_size=total_pairs,
+        )
     local_linear = torch.arange(total_pairs, device=device, dtype=torch.long) - pair_offsets[pair_tetra_ids]
 
     pair_dims_xyz = block_span_xyz[pair_tetra_ids]
@@ -456,11 +478,11 @@ def render_occ_volume_from_tetrahedra(
         "render": volume if active_only else volume.unsqueeze(0),
         "block_ids": unique_block_ids if active_only else None,
         "visibility_filter": visibility,
-        "selected_indices": selected_indices,
+        "selected_indices": None if compact else selected_indices,
         "radii": radii,
         "stats": {
             "num_tetrahedra": int(cells.shape[0]),
-            "num_active_tetrahedra": int(selected_indices.numel()),
+            "num_active_tetrahedra": int(active_count),
             "num_nonempty_blocks": int(unique_block_ids.numel()),
             "occupancy_backend": occupancy_backend,
             "num_pair_batches": num_pair_batches,

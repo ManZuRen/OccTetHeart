@@ -7,14 +7,14 @@ from gaussian_renderer.tetra_soft_occ_grid import render_occ_volume_from_tetrahe
 from occtetheart.benchmark_occupancy import study_command
 from occtetheart.cuda_occupancy import product, load_kernel
 
-BACKENDS = ("batched", "cuda_prod", "cuda_fused")
+BACKENDS = ("batched", "cuda_prod", "cuda_fused", "cuda_tile")
 
 
 class Controls(unittest.TestCase):
     def test_arms(self):
         for prefix,method in (("", "occupancy"), ("", "projection_occ"), ("cuda_", "projection_occ")):
             commands=[]
-            for variant, backend in zip(("", "prod_", "fused_"), BACKENDS):
+            for variant, backend in zip(("", "prod_", "fused_", "tile_"), BACKENDS):
                 cmd=study_command(Path("case"),Path("out"),dict(scale=.01,label_value=1),
                                   variant+prefix+"combined200",42,.001,.1,50,method)
                 self.assertEqual(cmd[cmd.index("--occupancy-backend")+1],backend)
@@ -23,6 +23,15 @@ class Controls(unittest.TestCase):
                 commands.append(cmd)
             self.assertEqual(commands[0],commands[1])
             self.assertEqual(commands[0],commands[2])
+            self.assertEqual(commands[0],commands[3])
+            for variant,backend in (("graph_", "cuda_fused"), ("both_", "cuda_tile")):
+                cmd=study_command(Path("case"),Path("out"),dict(scale=.01,label_value=1),
+                                  variant+prefix+"combined200",42,.001,.1,50,method)
+                self.assertEqual(cmd[cmd.index("--occupancy-backend")+1],backend)
+                cmd.remove("--graph-nvp")
+                for flag in ("--model-path","--occupancy-backend"):
+                    cmd[cmd.index(flag)+1]="-"
+                self.assertEqual(cmd,commands[0])
 
     def test_analytic_derivative(self):
         torch.manual_seed(10)
@@ -42,6 +51,21 @@ class OccupancyCUDA(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         load_kernel()
+
+    def test_tiled_packing(self):
+        # Include a culled cell between valid cells and a long candidate list.
+        v=torch.tensor([[.1,.1,.1],[2.4,.2,.3],[.3,2.1,.4],[.2,.3,2.8]],
+                       device="cuda")
+        v=torch.cat((v,v+10,v+.5)).requires_grad_()
+        cells=torch.arange(12,device="cuda").reshape(3,4).repeat(12,1)
+        kw=dict(cells=cells,volume_shape_zyx=(5,6,7),voxel_spacing_xyz=(1.,1.,1.),
+                block_size=(4,4,4),mode="prob_union",active_only=True,soft_boundary_width=0.)
+        check_render(v,kw)
+        for backend in ("cuda_fused","cuda_tile"):
+            pkg=render(vertices=v,occupancy_backend=backend,**kw)
+            self.assertEqual(pkg["stats"]["num_active_tetrahedra"],24)
+            empty=render(vertices=v+20,occupancy_backend=backend,**kw)
+            self.assertEqual(empty["render"].numel(),0)
 
     def test_zero_factors(self):
         x=torch.tensor([[1.,0.,0.,.25],[.3,.4,0.,1.],[.5,.8,.9,.5],[0.,1.,1.,1.]],

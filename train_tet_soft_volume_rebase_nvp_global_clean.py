@@ -74,7 +74,7 @@ def parse_args():
     parser.add_argument("--tetra-chunk-size", type=int, default=512, help="Legacy serial chunk size; batched default is 4x this many block-tet assignments.")
     parser.add_argument("--block-pair-batch-size", type=int, default=int(os.environ.get("OCC_BLOCK_PAIR_BATCH_SIZE","2048")), help="Block-tetra assignments processed concurrently per GPU batch.")
     parser.add_argument("--max-pair-voxels", type=int, default=int(os.environ.get("OCC_MAX_PAIR_VOXELS","4194304")), help="Cap candidate pair-voxel evaluations per batch.")
-    parser.add_argument("--occupancy-backend",choices=("batched","serial","cuda_prod","cuda_fused"),default=os.environ.get("OCC_OCCUPANCY_BACKEND","batched"),help="batched/serial reference, CUDA product or fused halfspace+product.")
+    parser.add_argument("--occupancy-backend",choices=("batched","serial","cuda_prod","cuda_fused","cuda_tile"),default=os.environ.get("OCC_OCCUPANCY_BACKEND","batched"),help="batched/serial reference, CUDA product or fused halfspace+product.")
     parser.add_argument("--loss-roi-z-mode", choices=("gt_nonempty_slices", "union", "full"), default="gt_nonempty_slices",
                         help="Full evaluates all NIfTI voxels; union crops to mesh+label bbox; gt_nonempty_slices uses labelled Z extent.")
     parser.add_argument("--adaptive-support", action="store_true", help="Use per-cell bounds for --boundary-thresh instead of a scalar padding.")
@@ -165,6 +165,7 @@ def parse_args():
                         help="Reduce loss on occupied candidate tiles; keep all missed positives.")
     parser.add_argument("--l1-union-margin", type=int, default=None,
                         help="Normalize full L1 sum by fixed mesh+GT box with this voxel margin.")
+    parser.add_argument("--graph-nvp", action="store_true", help="Capture the root NVP only, once per rebase interval.")
     parser.add_argument("--track-volumes", action="store_true")
     parser.add_argument("--flip-mode", choices=("relu","log"), default="relu")
     parser.add_argument("--flip-start", type=float, default=.2, help="Activation ratio V/V_initial.")
@@ -695,7 +696,7 @@ def main():
     torch.cuda.synchronize()
     if not np.isfinite(args.target_rescale) or args.target_rescale <= 0:
         raise ValueError("--target-rescale must be finite and positive.")
-    if args.occupancy_backend in ("cuda_prod", "cuda_fused"):
+    if args.occupancy_backend in ("cuda_prod", "cuda_fused", "cuda_tile"):
         from occtetheart.cuda_occupancy import load_kernel
         load_kernel()  # exclude extension build from iteration timing
     if args.active_block_loss and (args.loss_roi_z_mode != "full" or args.occupancy_backend == "serial"
@@ -985,6 +986,12 @@ def main():
     progress_bar = tqdm(range(1, total_iterations + 1), desc="Soft volume rebase training")
     training_loop_start_time = time.perf_counter()
 
+    if args.graph_nvp and (args.deformation_mode != "nvp" or args.projection_vertex_steps
+                           or tets.current_lod_depth != 0 or tets.level_parent_vertex_indices
+                           or getattr(pipe,"model_type","NVP") != "NVP"):
+        raise ValueError("Graph replay requires root-only NVP without XYZ warm start")
+    graphed = None
+    capture_sec = 0.
     nvp_gradient_checks = []
     snapshot_dir=Path(model_path)/"trajectory"
     if args.snapshot_every>0:
@@ -1006,6 +1013,12 @@ def main():
     if args.projection_weight > 0:
         stage_ends.update((args.projection_only_steps, args.projection_until))
     for iteration in progress_bar:
+        if args.graph_nvp and graphed is None:
+            from occtetheart.graph_nvp import capture_nvp
+            capture_start = time.perf_counter()
+            graphed = capture_nvp(tets.inn_network, tets.deformation_code, tets._xyz)
+            torch.cuda.synchronize()
+            capture_sec += time.perf_counter()-capture_start
         profile_this = iteration <= profile_steps
         phase_times = {}
         if profile_this:
@@ -1040,7 +1053,8 @@ def main():
 
         # The loss terms must share the same differentiable pre-step geometry.
         # Do not cache across optimizer.step/rebase or detach this tensor.
-        render_vertices = tets.get_vertices(tets.current_lod_depth)
+        render_vertices = (graphed(tets.deformation_code, tets._xyz) if graphed is not None
+                           else tets.get_vertices(tets.current_lod_depth))
         root_vertices = render_vertices if tets.current_lod_depth == 0 else tets.get_vertices(0)
         profile_mark("deform")
         # The next pre-step mesh is the preceding post-step mesh. Flush
@@ -1119,6 +1133,14 @@ def main():
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Non-finite loss at iteration {iteration}. Inspect element quality and coordinates.")
         profile_mark("regularizers")
+        if events is not None and render_vertices is root_vertices and active_deformation_mode == "nvp":
+            # The vertex adjoint is complete before NVP backward starts.
+            def mark_vertices(g, bucket=events):
+                event = torch.cuda.Event(enable_timing=True)
+                event.record()
+                bucket["loss_to_vertices"] = event
+                return g
+            render_vertices.register_hook(mark_vertices)
         loss.backward()
         profile_mark("backward")
         if active_deformation_mode != "vertex" and (iteration == 1 or (iteration-1) % args.rebase_every == 0 or iteration == total_iterations):
@@ -1232,6 +1254,7 @@ def main():
                 )
 
             if iteration < total_iterations and iteration % int(args.rebase_every) == 0:
+                graphed = None  # reset_inn installs a new module and optimizer
                 rebase_event = _bake_current_deformation_and_reset_nvp(
                     tets=tets,
                     template_tetra=training_tetra,
@@ -1294,6 +1317,9 @@ def main():
         for name, event in list(events.items())[1:]:
             sampled_ms[name] = sampled_ms.get(name, 0.) + previous.elapsed_time(event) / len(samples)
             previous = event
+    if "loss_to_vertices" in sampled_ms:
+        sampled_ms["nvp_backward"] = sampled_ms["backward"]
+        sampled_ms["backward"] += sampled_ms["loss_to_vertices"]
     print(f"[timing] iterations_sec={iterations_sec:.4f} ms_per_step={1000*iterations_sec/total_iterations:.3f}")
     final_mesh_path = Path(model_path) / "tetra_final_soft_volume_rebase.msh"
     _export_current_tetra_mesh_with_global(tets, final_mesh_path, tets.current_lod_depth, global_transform, source_mesh)
@@ -1377,6 +1403,8 @@ def main():
         "loss_roi_valid_z_count": int(roi_info["loss_roi_valid_z_count"]),
         "block_size_zyx": [int(v) for v in args.block_size],
         "occupancy_backend": args.occupancy_backend,
+        "graph_nvp": args.graph_nvp,
+        "graph_capture_sec": capture_sec,
         "block_pair_batch_size": args.block_pair_batch_size,
         "max_pair_voxels": args.max_pair_voxels,
         "tetra_chunk_size": int(args.tetra_chunk_size),

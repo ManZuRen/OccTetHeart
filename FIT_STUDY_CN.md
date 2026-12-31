@@ -61,3 +61,22 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/run_cuda_occupancy.sh pure
 - joint 自动先执行占据和投影测试，再固定 CUDA 投影、比较三种占据实现。pure 自动先做占据测试，拟合仅使用占据和原正则。cpu-projection 固定原 CPU 投影。训练默认六例，可追加 --cases tube torus。中断后指定 OUT=原目录，命令末尾追加 --resume。
 - 组名前缀 prod_ 仅替换批内分段乘积及反向。fused_ 再融合四面归一化距离、sigmoid 和乘积，反向重算并按块与四面体的配对归约梯度。配对排序、半空间参数构造、跨批合并、顶点梯度汇总及 NVP 仍用原路径。cuda_ 指投影，fused_cuda_combined200 表示两者都开。
 - 单独 fit 使用 --occupancy-backend cuda_prod 或 cuda_fused，限 FP32、固定体素间距、prob_union、无额外 opacity、一阶求导。默认 batched。summary.csv 的 backward_ms 是整个训练反向，peak_MB 是进程训练峰值。看整步 ms_per_step、winding_dice、RR05、MR05、翻转和首次非法步，浮点舍入可能改变优化轨迹。
+
+## 第二轮速度对照
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/run_cuda_occupancy.sh speed
+```
+
+可追加 `--cases tube torus`。用 speed-pure 切换到纯占据。先检查同一几何上的占据、顶点梯度及 NVP 参数梯度。若当前环境无法通过 NVP 图捕获检查，脚本会警告并仅运行前两组，也可设 OCC_GRAPH=0 主动关闭。
+
+|组名前缀|占据|NVP|
+|---|---|---|
+|fused_|上一轮融合版|常规执行|
+|tile_|共享内存、候选并行和索引复用|常规执行|
+|graph_|上一轮融合版|CUDA Graph|
+|both_|同 tile_|CUDA Graph|
+
+四组使用相同 combined200 配置。joint 对应的 speed 使用 CUDA 投影。单独 fit 选择 `--occupancy-backend cuda_tile` 和可选的 `--graph-nvp`。每个线程块处理 32 个采样点，4 个 warp 共享每批最多 16 个四面体面参数，按原顺序相乘。活动块路径为域外单元分配零个候选，省去 nonzero 同步，不返回 selected_indices。每步重新生成候选，反向复用所属块索引。NVP 图只覆盖固定形状的根顶点映射及其反向，重置网络后重新捕获，导出仍走原模型。
+
+summary.csv 的 it_s、ms_per_step 包含重捕获和日志，capture_sec 为整次训练累计捕获时间。loss_to_vertices_ms 包含占据、投影及正则反向到顶点，nvp_backward_ms 为顶点到参数的反向，两者之和为 backward_ms。采样计时只用于定位开销。用相同案例比较整步耗时、winding_dice、RR05、MR05、neg 和 first_invalid_step。

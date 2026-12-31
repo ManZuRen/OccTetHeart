@@ -53,6 +53,40 @@ __global__ void forward_kernel(const float* rows, const float* xyz, const int64_
     }
 }
 
+// One CTA owns 32 consecutive voxels of one tile. Four warps evaluate
+// independent candidates. The first warp multiplies in the original order.
+__global__ void tile_kernel(const float* rows,const float* xyz,const int64_t* ends,
+        int pairs,int width,float alpha,float bias,float* state) {
+    int groups=(width-1)/32+1, tile=blockIdx.x/groups;
+    int t=threadIdx.x, lane=t%32, warp=t/32;
+    int v=(blockIdx.x%groups)*32+lane;
+    int64_t begin=tile ? ends[tile-1] : 0, end=ends[tile];
+    if (begin<0 || begin>end || end>pairs) return;
+    __shared__ float planes[16*20];
+    __shared__ float factors[16][32];
+    float prod=1.f;
+    for (int64_t k=begin;k<end;k+=16) {
+        int len=static_cast<int>(end-k);
+        if (len>16) len=16;
+        for (int j=t;j<len*20;j+=NT) planes[j]=rows[20*k+j];
+        __syncthreads();
+        if (v<width) {
+            #pragma unroll
+            for (int j=0;j<16;j+=4) {
+                if (j+warp<len) {
+                    float s[4], h[4];
+                    factors[j+warp][lane]=1.f-evaluate(planes+20*(j+warp),xyz+3LL*v,alpha,bias,s,h);
+                }
+            }
+        }
+        __syncthreads();
+        if (warp==0 && v<width)
+            for (int j=0;j<len;++j) prod*=factors[j][lane];
+        __syncthreads();
+    }
+    if (warp==0 && v<width) state[tile*width+v]=prod;
+}
+
 __global__ void product_grad(const float* rows,const int64_t* owner,const float* state,
         const float* grad,int n,int size,int width,float* dx) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -120,14 +154,18 @@ void check(const Tensor& rows,const Tensor& xyz,const Tensor& index,bool fused) 
         "Invalid occupancy shapes or batch too large");
 }
 
-Tensor forward(const Tensor& rows,const Tensor& xyz,const Tensor& ends,double alpha,double bias,bool fused) {
+Tensor forward(const Tensor& rows,const Tensor& xyz,const Tensor& ends,double alpha,double bias,bool fused,bool tiled) {
+    TORCH_CHECK(!tiled || fused, "Tiled kernel needs plane rows");
     check(rows,xyz,ends,fused);
     c10::cuda::CUDAGuard guard(rows.device());
     auto out=at::empty({fused ? 1 : 3,ends.numel(),xyz.size(0)},rows.options());
     int size=ends.numel()*xyz.size(0);
     auto stream=c10::cuda::getCurrentCUDAStream();
     auto grid=(size-1)/NT+1;
-    if (fused)
+    if (tiled)
+        tile_kernel<<<ends.numel()*((xyz.size(0)-1)/32+1),NT,0,stream>>>(rows.data_ptr<float>(),
+            xyz.data_ptr<float>(),ends.data_ptr<int64_t>(),rows.size(0),xyz.size(0),alpha,bias,out.data_ptr<float>());
+    else if (fused)
         forward_kernel<true><<<grid,NT,0,stream>>>(rows.data_ptr<float>(),xyz.data_ptr<float>(),
             ends.data_ptr<int64_t>(),rows.size(0),xyz.size(0),alpha,bias,out.data_ptr<float>(),size);
     else
@@ -162,7 +200,7 @@ Tensor backward(const Tensor& rows,const Tensor& xyz,const Tensor& owner,const T
 }
 }
 TORCH_LIBRARY(occtet_occ,m) {
-    m.def("forward(Tensor rows, Tensor xyz, Tensor ends, float alpha, float bias, bool fused) -> Tensor");
+    m.def("forward(Tensor rows, Tensor xyz, Tensor ends, float alpha, float bias, bool fused, bool tiled) -> Tensor");
     m.def("backward(Tensor rows, Tensor xyz, Tensor owner, Tensor state, Tensor grad, float alpha, float bias, bool fused) -> Tensor");
     m.impl("forward",c10::DispatchKey::CUDA,&occ_tet::forward);
     m.impl("backward",c10::DispatchKey::CUDA,&occ_tet::backward);

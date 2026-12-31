@@ -52,6 +52,11 @@ STUDY = {
 CUDA_STUDY = {"cuda_"+name: settings for name, settings in STUDY.items()}
 OCC_ARMS = {prefix+name: (name, backend) for name in (*STUDY, *CUDA_STUDY)
             for prefix, backend in (("prod_", "cuda_prod"), ("fused_", "cuda_fused"))}
+# Keep the speed study small. Cross tile dispatch with graph replay.
+for base in ("combined200", "cuda_combined200"):
+    OCC_ARMS["tile_"+base]=(base,"cuda_tile")
+    OCC_ARMS["graph_"+base]=(base,"cuda_fused")
+    OCC_ARMS["both_"+base]=(base,"cuda_tile")
 ALL_STUDY = {**STUDY, **CUDA_STUDY}
 ALL_STUDY.update({name: ALL_STUDY[base] for name,(base,_) in OCC_ARMS.items()})
 
@@ -70,6 +75,8 @@ def study_command(case, out, meta, name, seed, lr, weight, snapshot, method):
     cmd[cmd.index("--model-path")+1] = str(out/name)
     cmd += ["--track-volumes"]
     cmd[cmd.index("--occupancy-backend")+1] = occupancy
+    if name.startswith(("graph_", "both_")):
+        cmd += ["--graph-nvp"]
     if projection == "cuda":
         cmd += ["--projection-backend","cuda"]
     if packed:
@@ -226,6 +233,10 @@ def main():
                 l1_denominator=profile.get("denominator"), ms_per_step=profile.get("ms_step"),
                 occupancy_backend=profile.get("occupancy_backend"), peak_MB=profile.get("peak_MB"),
                 projection_backend=profile.get("projection_backend"), projection_ms=profile.get("projection"),occupancy_ms=profile.get("occupancy"),
+                it_s=iteration/optimizer_sec if iteration and optimizer_sec else None,
+                capture_sec=profile.get("capture_sec"),deform_ms=profile.get("deform"),
+                loss_to_vertices_ms=profile.get("loss_to_vertices"),nvp_backward_ms=profile.get("nvp_backward"),
+                logging_rebase_ms=profile.get("logging_rebase"),adam_ms=profile.get("adam"),
                 backward_ms=profile.get("backward"),profile_active_fraction=profile.get("active_fraction"),
                 profile_matched_fraction=profile.get("matched_fraction"),
                 run=str(run or ""))
@@ -286,6 +297,9 @@ def main():
                     profile=dict(s.get("sampled_phase_ms",{}))
                     if s["occupancy_backend"] != arm_backends(method)[1]:
                         raise RuntimeError("Unexpected occupancy backend")
+                    if s["graph_nvp"] != method.startswith(("graph_","both_")):
+                        raise RuntimeError("Unexpected NVP graph setting")
+                    profile["capture_sec"]=s["graph_capture_sec"]
                     profile.update(occupancy_backend=s["occupancy_backend"],peak_MB=s["peak_cuda_memory_allocated_mb"])
                     profile["projection_backend"]=s.get("projection_backend")
                     profile["ms_step"]=s.get("ms_per_step")

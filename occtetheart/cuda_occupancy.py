@@ -18,24 +18,25 @@ def load_kernel():
 
 class _Product(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, rows, xyz, counts, alpha, bias, fused):
+    def forward(ctx, rows, xyz, counts, alpha, bias, fused, owner):
         if xyz.requires_grad:
             raise ValueError("CUDA occupancy requires fixed voxel spacing")
         ends = counts.cumsum(0)
-        state = load_kernel().forward(rows, xyz, ends, alpha, bias, fused)
-        ctx.save_for_backward(rows, xyz, counts, state)
+        state = load_kernel().forward(rows, xyz, ends, alpha, bias, fused, owner is not None)
+        ctx.save_for_backward(rows, xyz, counts, state, owner)
         ctx.params = alpha, bias, fused
         return state[0]
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        rows, xyz, counts, state = ctx.saved_tensors
-        owner = torch.repeat_interleave(counts, output_size=rows.shape[0])
+        rows, xyz, counts, state, owner = ctx.saved_tensors
+        if owner is None:
+            owner = torch.repeat_interleave(counts, output_size=rows.shape[0])
         dx = load_kernel().backward(rows, xyz, owner, state, grad.contiguous(), *ctx.params)
-        return dx, None, None, None, None, None
+        return dx, None, None, None, None, None, None
 
 
-def product(rows, xyz, counts, alpha=1., bias=0., fused=False):
+def product(rows, xyz, counts, alpha=1., bias=0., fused=False, owner=None):
     return _Product.apply(rows.contiguous(), xyz.contiguous(), counts.contiguous(),
-                          float(alpha), float(bias), fused)
+                          float(alpha), float(bias), fused, owner)
