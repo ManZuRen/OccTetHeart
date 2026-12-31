@@ -123,6 +123,19 @@ def validate_fit(run, method, weight, lr, iterations=300, backend="cpu"):
     return s
 
 
+def is_speed_extension(old, new):
+    base={"projection_occ":"cuda_combined200","occupancy":"combined200"}.get(new["study"])
+    if not base:
+        return False
+    arms=[prefix+"_"+base for prefix in ("fused","tile","graph","both")]
+    if new["methods"]!=arms or old["methods"]!=arms[:2]:
+        return False
+    original=dict(new, methods=arms[:2])
+    for field in ("nvp_steps","projection_backend","occupancy_backend"):
+        original[field]={m:new[field][m] for m in arms[:2]}
+    return old==original
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cases",nargs="+",choices=BENCHMARK_CASES,
@@ -130,6 +143,7 @@ def main():
     p.add_argument("--case-dir",type=Path,action="append",default=[],
                    help="Add an existing case containing source_local.msh, target.nii.gz, demo.json. Repeat for multiple.")
     p.add_argument("--out",type=Path)
+    p.add_argument("--extend-speed", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--resume",action="store_true",help="Reuse completed arms in the same --out directory.")
     p.add_argument("--methods",nargs="+",choices=ALL_METHODS,default=METHODS)
     p.add_argument("--study", choices=("projection_occ","occupancy"),
@@ -192,10 +206,23 @@ def main():
         dice="full-volume voxel-center winding threshold .5, no smoothing",
         cases={k:str(v) for k,v in cases.items()})
     if a.resume:
-        if protocol != json.loads((out/"protocol.json").read_text()):
+        old=json.loads((out/"protocol.json").read_text())
+        if a.extend_speed and is_speed_extension(old,protocol):
+            backup=out/"protocol.before_graph.json"
+            if not backup.exists():
+                backup.write_text(json.dumps(old,indent=2))
+            temp=out/"protocol.json.partial"
+            temp.write_text(json.dumps(protocol,indent=2))
+            temp.replace(out/"protocol.json")
+        elif protocol != old:
             p.error("Resume requires the original protocol and options (including OCC_SAMPLE_EVERY)")
     else:
         (out/"protocol.json").write_text(json.dumps(protocol,indent=2))
+    if a.resume:
+        for filename in ("summary.csv","trajectory.csv","aggregate.csv","failures.csv"):
+            file=out/filename
+            if file.exists():
+                file.rename(out/(filename+"."+datetime.now().strftime("%Y%m%d_%H%M%S_%f")+".bak"))
     rows,curve,failures=[],[],[]
     def flush():
         write_csv(out/"summary.csv",rows)
@@ -342,6 +369,10 @@ def main():
             except Exception as exc:
                 failures.append(dict(case=name,method=method,error=str(exc),log=str(case_out/f"{method}.log")))
                 print(f"[failed] {name}/{method}: {exc}",flush=True)
+                if method.startswith(("graph_", "both_")):
+                    log=case_out/f"{method}.log"
+                    if log.exists():
+                        print(log.read_text(errors="replace")[-1800:],flush=True)
             flush()
             if a.visualize and any(r["case"]==name and r["method"]==method for r in rows):
                 try:

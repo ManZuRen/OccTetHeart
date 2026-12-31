@@ -68,7 +68,7 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/run_cuda_occupancy.sh pure
 CUDA_VISIBLE_DEVICES=0 bash scripts/run_cuda_occupancy.sh speed
 ```
 
-可追加 `--cases tube torus`。用 speed-pure 切换到纯占据。先检查同一几何上的占据、顶点梯度及 NVP 参数梯度。若当前环境无法通过 NVP 图捕获检查，脚本会警告并仅运行前两组，也可设 OCC_GRAPH=0 主动关闭。
+可追加 `--cases tube torus`。用 speed-pure 切换到纯占据。先检查同一几何上的占据、顶点梯度及 NVP 参数梯度。预检失败时停止并记录错误。仅显式设 OCC_GRAPH=0 才执行两组。已有两组时运行 `CUDA_VISIBLE_DEVICES=0 bash scripts/run_cuda_occupancy.sh complete` 补齐最近一次标准 speed 目录，也可在 complete 后指定原输出目录。补跑读取原协议和案例，按 benchmark_done.json 跳过已完成组，保留旧汇总备份。图检查日志保存在原目录 graph_preflight_*.log。
 
 |组名前缀|占据|NVP|
 |---|---|---|

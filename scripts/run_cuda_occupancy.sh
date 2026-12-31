@@ -10,13 +10,14 @@ mkdir -p "$TORCH_EXTENSIONS_DIR" "$ROOT/outputs"
 mode="${1:-joint}"
 if (( $# )); then shift; fi
 case "$mode" in
+    complete) exec python -m occtetheart.complete_speed "$@" ;;
     check) ;;
     speed) study=projection_occ; base=cuda_combined200 ;;
     speed-pure) study=occupancy; base=combined200 ;;
     joint) study=projection_occ; base=cuda_combined200 ;;
     pure) study=occupancy; base=combined200 ;;
     cpu-projection) study=projection_occ; base=combined200 ;;
-    *) echo 'Usage: bash scripts/run_cuda_occupancy.sh [check|joint|pure|cpu-projection|speed|speed-pure] [--cases tube ...]' >&2; exit 2 ;;
+    *) echo 'Usage: bash scripts/run_cuda_occupancy.sh [complete|check|joint|pure|cpu-projection|speed|speed-pure] [--cases tube ...]' >&2; exit 2 ;;
 esac
 stamp=$(date +%Y%m%d_%H%M%S)
 out="${OUT:-$ROOT/outputs/occ_cuda_${mode}_$stamp}"
@@ -30,12 +31,15 @@ arms=("$base" "prod_$base" "fused_$base")
 if [[ "$mode" == speed || "$mode" == speed-pure ]]; then
     arms=("fused_$base" "tile_$base")
     if [[ "${OCC_GRAPH:-1}" == 1 ]]; then
-        if python -m tests.check_graph_nvp; then
-            arms+=("graph_$base" "both_$base")
-        else
-            echo '[warning] NVP graph preflight failed. Running only fused and tile arms.' >&2
-        fi
+        python -u -m tests.check_graph_nvp 2>&1 | tee "$out.graph.$stamp.log"
+        arms+=("graph_$base" "both_$base")
+    elif [[ "$OCC_GRAPH" == 0 ]]; then
+        echo "[speed] OCC_GRAPH=0 explicitly selects two arms" >&2
+    else
+        echo "Expected OCC_GRAPH=0 or 1" >&2
+        exit 2
     fi
+    echo "[arms] ${arms[*]}"
 fi
 python -m occtetheart.benchmark_occupancy --study "$study" \
     --arms "${arms[@]}" --out "$out" "$@"
