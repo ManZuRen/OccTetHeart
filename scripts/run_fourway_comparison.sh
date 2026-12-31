@@ -15,6 +15,9 @@ OUT="${OUT:-$ROOT/outputs/official_tile8_v3_norebase_$(date +%Y%m%d_%H%M%S)}"
 mkdir -p "$ROOT/outputs" "$TORCH_EXTENSIONS_DIR"
 command -v ffmpeg >/dev/null || { echo 'ffmpeg is required for MP4 videos'; exit 1; }
 "$SURFACE_PY" -c 'import torch; from pytorch3d import _C; import torch_scatter; assert torch.cuda.is_available()'
+"$SURFACE_PY" -c 'import trimesh, rtree; assert trimesh.creation.box().contains([[0.,0.,0.]]).tolist() == [True]' || {
+  echo 'GHD CPD requires trimesh R-tree containment. Install rtree in SURFACE_PY environment.' >&2; exit 1;
+}
 for repo in GHDHeart; do
   test -f "$OCC_SURFACE_ROOT/$repo/ops/mesh_geometry.py" || { echo 'Run scripts/setup_surface_baselines.sh first'; exit 1; }
 done

@@ -41,6 +41,8 @@ d={x.metadata["Name"]:x.version for x in m.distributions() if x.metadata.get("Na
 Path(sys.argv[1]).write_text("".join(f"{n}=={v}\n" for n,v in sorted(d.items())))
 PY
 "$PY" -m pip install -c "$CONSTRAINT" iopath fvcore ninja setuptools wheel pybind11 einops trimesh torch_geometric
+# Native GHD CPD uses trimesh.sample.volume_mesh -> mesh.contains -> R-tree.
+"$PY" -m pip install -c "$CONSTRAINT" --only-binary=:all: rtree
 if ! "$PY" -c 'import torch_scatter' 2>/dev/null; then
   "$PY" -m pip install -c "$CONSTRAINT" --no-index --no-deps --only-binary=:all: 'torch_scatter==2.1.2+pt25cu124' \
     -f https://data.pyg.org/whl/torch-2.5.0+cu124.html
@@ -90,8 +92,10 @@ PY
 done
 "$PY" - "$THIRD/GHDHeart" <<'PY'
 import sys
+import trimesh, rtree
+assert trimesh.creation.box().contains([[0.,0.,0.]]).tolist() == [True]
 sys.path.insert(0,sys.argv[1])
 from GHD import GHD_config,GHDmesh
-print("GHD import OK")
+print("GHD import and trimesh R-tree containment OK")
 PY
 echo "SURFACE_PY=$("$PY" -c 'import sys;print(sys.executable)')"

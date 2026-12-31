@@ -17,6 +17,9 @@ command -v "$SURFACE_PY" >/dev/null || { echo 'Run scripts/setup_surface_baselin
   echo "Surface dependency import failed with $SURFACE_PY; check the traceback above (not necessarily a missing installation)." >&2
   exit 1
 }
+"$SURFACE_PY" -c 'import trimesh, rtree; assert trimesh.creation.box().contains([[0.,0.,0.]]).tolist() == [True]' || {
+  echo 'GHD CPD requires trimesh R-tree containment. Install rtree in SURFACE_PY environment.' >&2; exit 1;
+}
 SUPPORT_ARGS=(--soft-boundary-width 0)
 DEMO_SUPPORT_ARGS=()
 if [[ "${ADAPTIVE_SUPPORT:-0}" == 1 ]]; then
