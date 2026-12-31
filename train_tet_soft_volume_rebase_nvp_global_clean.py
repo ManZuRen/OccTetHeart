@@ -38,12 +38,17 @@ from occtetheart.geometry import (
 from eval_tet_mesh import evaluate_tetra_mesh_quality
 from occtetheart.surface_projection import phase_flags
 from occtetheart.fit_controls import ActiveBlocks, signed_volumes, tail_lr, union_count, volume_barrier
+from occtetheart.presets import FAST_V1, fast_v1_defaults
 
 
 def parse_args():
+    preset_parser = ArgumentParser(add_help=False, allow_abbrev=False)
+    preset_parser.add_argument("--preset", choices=(FAST_V1,))
+    selected, _ = preset_parser.parse_known_args()
     parser = ArgumentParser(
         description="Train OccTetHeart with per-tetra half-space 3D occupancy rendering and periodically bake the current NVP deformation into a new tetra mesh."
     )
+    parser.add_argument("--preset", choices=(FAST_V1,), help="Versioned tested dense-volume fitting defaults; explicit options override.")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--mesh", type=str, help="Pre-aligned, centered and scaled tetrahedral mesh.")
     inputs.add_argument("--template-msh", type=str, default=None, help="Template tetra mesh (.msh) to register to --label-nifti before training.")
@@ -173,7 +178,16 @@ def parse_args():
                         help="Hold initial LR for half the fit, then cosine decay to this LR.")
     pipe = PipelineParams(parser)
     opt = OptimizationParams(parser)
+    if selected.preset == FAST_V1:
+        parser.set_defaults(**fast_v1_defaults())
     args = parser.parse_args()
+    if args.preset != selected.preset:
+        parser.error("Spell out --preset")
+    if args.preset == FAST_V1:
+        if args.projection_until is None:
+            args.projection_until = args.iterations
+        if args.nvp_tail_lr is None:
+            args.nvp_tail_lr = args.inn_lr_init * .2
     return args, pipe.extract(args), opt.extract(args)
 
 
@@ -1368,6 +1382,7 @@ def main():
         "label_nifti": os.path.abspath(args.label_nifti),
         "label_value": int(args.label_value),
         "iterations": total_iterations,
+        "preset": args.preset,
         "projection_weight": args.projection_weight,
         "projection_kind": args.projection_kind,
         "projection_backend": args.projection_backend if args.projection_weight > 0 and args.projection_kind == "surface" else None,

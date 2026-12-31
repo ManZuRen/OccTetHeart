@@ -13,6 +13,7 @@ from occtetheart.benchmark_fit import command, ARMS
 from occtetheart.benchmark_vvf_refine import FINAL, run_command, checked_mesh, check_target
 from occtetheart.synthetic import BENCHMARK_CASES
 from occtetheart.surface_projection import phase_flags
+from occtetheart.presets import FAST_V1, FAST_V1_ARM
 
 METHODS = ("vvf", "projection", "projection_occ", "occupancy")
 ALL_METHODS = (*METHODS, "profile_occ")
@@ -74,6 +75,8 @@ def study_command(case, out, meta, name, seed, lr, weight, snapshot, method):
     cmd = fit_command(case, out, meta, method, seed, lr, weight, snapshot, steps)
     cmd[cmd.index("--model-path")+1] = str(out/name)
     cmd += ["--track-volumes"]
+    if name == FAST_V1_ARM:
+        cmd += ["--preset", FAST_V1]
     cmd[cmd.index("--occupancy-backend")+1] = occupancy
     if name.startswith(("graph_", "both_")):
         cmd += ["--graph-nvp"]

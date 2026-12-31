@@ -63,6 +63,25 @@ python -m occtetheart prepare --mesh "$D/source_local.msh" --label-nifti "$LABEL
 
 ## 4. 拟合和评价
 
+**稠密标签推荐固定基线 fast-v1（200 步）**：六案例实测最快的 fused_cuda_combined200。只优化 NVP，CUDA 占据与 CUDA 表面投影、活动块全域损失；禁用 Tile/Graph。旧 fit 的默认配置不变。
+
+```bash
+# 六例基线复现（同一配置、同一评价；不重复跑 CUDA/Graph 微基准）
+CUDA_VISIBLE_DEVICES=0 bash scripts/run_cuda_occupancy.sh fast
+
+# 已对齐的真实案例：显式指定坐标、标签和输出路径
+CUDA_VISIBLE_DEVICES=0 bash scripts/run_cuda_occupancy.sh fast-fit \
+    --mesh "$D/aligned.msh" --mesh-space local \
+    --label-nifti "$LABEL" --label-value 1 --target-rescale 0.01 \
+    --model-path "$ROOT/outputs/fast_v1_patient"
+# 等价入口：已配置 CUDA_HOME/TORCH_EXTENSIONS_DIR 时 python -m occtetheart fit --preset fast-v1 ...
+# --snapshot-every 0 可关闭中间网格导出；严格复现六例时保留默认 50。
+```
+
+完整参数、实际计时及后续优化判据见 [FIT_STUDY_CN.md](FIT_STUDY_CN.md#固定基线-fast-v1)。fast-v1 只适用于稠密标注；稀疏 MRI 的未观测区域不能当作背景，不能直接使用该配置中的全域占据及由稠密标签提取的表面投影。
+
+**原始自定义入口**（用于其他配置、稀疏监督研究或历史实验）：
+
 ```bash
 python -m occtetheart fit --mesh "$D/aligned.msh" --mesh-space local \
     --label-nifti "$LABEL" --label-value 1 --target-rescale 0.01 \
