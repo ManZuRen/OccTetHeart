@@ -77,6 +77,6 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/run_cuda_occupancy.sh speed
 |graph_|上一轮融合版|CUDA Graph|
 |both_|同 tile_|CUDA Graph|
 
-四组使用相同 combined200 配置。joint 对应的 speed 使用 CUDA 投影。单独 fit 选择 `--occupancy-backend cuda_tile` 和可选的 `--graph-nvp`。每个线程块处理 32 个采样点，4 个 warp 共享每批最多 16 个四面体面参数，按原顺序相乘。活动块路径为域外单元分配零个候选，省去 nonzero 同步，不返回 selected_indices。每步重新生成候选，反向复用所属块索引。NVP 图只覆盖固定形状的根顶点映射及其反向，重置网络后重新捕获，导出仍走原模型。
+四组使用相同 combined200 配置。joint 对应的 speed 使用 CUDA 投影。单独 fit 选择 `--occupancy-backend cuda_tile` 和可选的 `--graph-nvp`。每个线程块处理 32 个采样点，4 个 warp 共享每批最多 16 个四面体面参数，按原顺序相乘。活动块路径为域外单元分配零个候选，省去 nonzero 同步，不返回 selected_indices。每步重新生成候选，反向复用所属块索引。graph 和 both 采用分段 CUDA Graph。每层的 Tiny-CUDA-NN DenseGrid 在图外执行，图中仅含 PyTorch 特征投影、MLP、坐标更新及其反向。编码器保持可训练，重置网络后重新捕获。导出仍走原模型。训练摘要 graph_scope 为 torch_coupling_tails，不能与整网捕获混称。
 
 summary.csv 的 it_s、ms_per_step 包含重捕获和日志，capture_sec 为整次训练累计捕获时间。loss_to_vertices_ms 包含占据、投影及正则反向到顶点，nvp_backward_ms 为顶点到参数的反向，两者之和为 backward_ms。采样计时只用于定位开销。用相同案例比较整步耗时、winding_dice、RR05、MR05、neg 和 first_invalid_step。

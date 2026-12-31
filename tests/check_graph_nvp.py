@@ -12,7 +12,8 @@ def main():
         code=torch.zeros(8,device="cuda")
         v=torch.rand(size,3,device="cuda")*.15-.075
         params=tuple(p for p in net.parameters() if p.requires_grad)
-        print(f"[graph] capture vertices={size}",flush=True)
+        print(f"[graph] capture torch coupling tails only, DenseGrid eager, vertices={size}",flush=True)
+        original=v.clone()
         replay=capture_nvp(net,code,v)
         for k in range(3):
             # Start at identity, then exercise nonzero gradients through the grid.
@@ -27,8 +28,11 @@ def main():
             z=replay(code,v)
             torch.testing.assert_close(z,y,rtol=1e-5,atol=1e-6)
             actual=torch.autograd.grad(z,params,w,allow_unused=True)
+            torch.testing.assert_close(v,original,atol=0,rtol=0)
             names=[n for n,p in net.named_parameters() if p.requires_grad]
             for name,a,b in zip(names,actual,ref):
+                if ".projection.model." in name and (a is None or b is None):
+                    raise AssertionError(f"Disconnected grid parameter: {name}")
                 torch.testing.assert_close(a,b,rtol=2e-3,atol=1e-5,msg=lambda msg:f"{name}: {msg}")
     print("[ok] NVP graph replay and gradients")
 

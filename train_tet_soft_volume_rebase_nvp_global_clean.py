@@ -165,7 +165,7 @@ def parse_args():
                         help="Reduce loss on occupied candidate tiles; keep all missed positives.")
     parser.add_argument("--l1-union-margin", type=int, default=None,
                         help="Normalize full L1 sum by fixed mesh+GT box with this voxel margin.")
-    parser.add_argument("--graph-nvp", action="store_true", help="Capture the root NVP only, once per rebase interval.")
+    parser.add_argument("--graph-nvp", action="store_true", help="Replay PyTorch coupling tails with eager DenseGrid, recaptured per rebase.")
     parser.add_argument("--track-volumes", action="store_true")
     parser.add_argument("--flip-mode", choices=("relu","log"), default="relu")
     parser.add_argument("--flip-start", type=float, default=.2, help="Activation ratio V/V_initial.")
@@ -1404,6 +1404,7 @@ def main():
         "block_size_zyx": [int(v) for v in args.block_size],
         "occupancy_backend": args.occupancy_backend,
         "graph_nvp": args.graph_nvp,
+        "graph_scope": "torch_coupling_tails" if args.graph_nvp else None,
         "graph_capture_sec": capture_sec,
         "block_pair_batch_size": args.block_pair_batch_size,
         "max_pair_voxels": args.max_pair_voxels,
