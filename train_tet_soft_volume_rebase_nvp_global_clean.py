@@ -166,6 +166,10 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--aligned-mesh-output", type=str, default=None, help="Optional path for the template-aligned mesh written before training.")
 
+    parser.add_argument("--block-sample-fraction", type=float, default=1.,
+                        help="Optional stratified random spatial tile subset per step; keep all assigned tetrahedra.")
+    parser.add_argument("--observed-z", type=int, nargs="+", default=None,
+                        help="Explicit observed Z indices, including known empty slices; other voxels unsupervised.")
     parser.add_argument("--active-block-loss", action="store_true",
                         help="Reduce loss on occupied candidate tiles; keep all missed positives.")
     parser.add_argument("--l1-union-margin", type=int, default=None,
@@ -513,7 +517,7 @@ def _prepare_training_mesh(args, model_path: str) -> tuple[str, bool, Optional[d
     return str(out_msh), not args.mesh_is_local, summary
 
 
-def _forward_soft_volume_occ(args, tets, volume_shape_zyx, spacing_xyz, grid_origin_xyz, global_transform=None, vertices=None, active_only=False):
+def _forward_soft_volume_occ(args, tets, volume_shape_zyx, spacing_xyz, grid_origin_xyz, global_transform=None, vertices=None, active_only=False, allowed_block_mask=None):
     lod = tets.current_lod_depth
     if vertices is None:
         vertices = tets.get_vertices(lod)
@@ -522,6 +526,7 @@ def _forward_soft_volume_occ(args, tets, volume_shape_zyx, spacing_xyz, grid_ori
     return render_occ_volume_from_tetrahedra(
         vertices=vertices,
         active_only=active_only,
+        allowed_block_mask=allowed_block_mask,
         cells=tets.get_cells(lod),
         opacities=tets.get_opacities(lod) if args.multiply_opacity else None,
         volume_shape_zyx=volume_shape_zyx,
@@ -716,6 +721,13 @@ def main():
     if args.active_block_loss and (args.loss_roi_z_mode != "full" or args.occupancy_backend == "serial"
                                    or args.projection_kind == "occupancy-profile"):
         raise ValueError("Active loss requires full grid, batched backend and no profile sampling.")
+    if not 0 < args.block_sample_fraction <= 1:
+        raise ValueError("Block sample fraction must be in (0,1]")
+    if args.block_sample_fraction < 1 or args.observed_z is not None:
+        if not args.active_block_loss or args.rebase_every < opt.iterations or args.l1_union_margin is not None:
+            raise ValueError("Optional sampling/observations need full active tile loss, no rebase, no L1 union denominator")
+    if args.observed_z is not None and (args.projection_weight != 0 or args.template_msh is not None):
+        raise ValueError("Sparse observations require prealigned mesh and no dense-surface projection")
     if args.l1_union_margin is not None and (not args.active_block_loss or args.l1_union_margin < 0):
         raise ValueError("L1 union margin needs active blocks and nonnegative margin.")
     if args.flip_mode == "log" and not (0 < args.flip_start <= 1 and 0 < opt.lambda_relu_tet < float("inf")):
@@ -791,6 +803,14 @@ def main():
     volume = _load_label_volume_compat(args.label_nifti)
     label_zyx = np.asarray(volume["array"], dtype=np.float32)
     gt_mask_zyx = foreground(label_zyx, [args.label_value]).astype(np.float32)
+    observed_zyx = None
+    if args.observed_z is not None:
+        if (len(set(args.observed_z)) != len(args.observed_z)
+            or min(args.observed_z)<0 or max(args.observed_z)>=gt_mask_zyx.shape[0]):
+            raise ValueError("Invalid observed Z indices")
+        observed_zyx = np.zeros(gt_mask_zyx.shape,dtype=bool)
+        observed_zyx[args.observed_z] = True
+        gt_mask_zyx[~observed_zyx] = 0.
 
     if not gt_mask_zyx.any():
         raise ValueError(f"Empty foreground for --label-value {args.label_value} in {args.label_nifti}.")
@@ -814,6 +834,11 @@ def main():
     z1, y1, x1 = [int(v) for v in roi_info["end_idx_zyx"]]
     gt_mask_roi_zyx = gt_mask_zyx[z0:z1, y0:y1, x0:x1]
     gt_occ = torch.from_numpy(gt_mask_roi_zyx).cuda().unsqueeze(0)
+    valid_roi = None if observed_zyx is None else torch.from_numpy(observed_zyx[z0:z1,y0:y1,x0:x1]).cuda().unsqueeze(0)
+    def observed_pair(pred):
+        if valid_roi is None:
+            return pred,gt_occ
+        return pred[valid_roi][None,:],gt_occ[valid_roi][None,:]
 
     opt.use_cell_scale = False
     tets = HierarchicalTetrahedraModel(
@@ -831,11 +856,11 @@ def main():
         reference = signed_volumes(tets._xyz.detach(), tets.level_cells[0])
         if not (torch.isfinite(reference) & (reference > 0)).all():
             raise ValueError("Relative barrier requires valid, positive initial tetrahedra")
-    denominator = gt_occ.numel()
+    denominator = gt_occ.numel() if valid_roi is None else int(valid_roi.sum())
     if args.l1_union_margin is not None:
         denominator = union_count(training_tetra.vertices, roi_info["full_origin_xyz"], spacing_xyz,
                                   gt_mask_zyx.shape, gt_mask_zyx, args.l1_union_margin)
-    active = ActiveBlocks(gt_occ, args.block_size, denominator) if args.active_block_loss else None
+    active = ActiveBlocks(gt_occ, args.block_size, denominator, valid_roi) if args.active_block_loss else None
     tets.setup_model(pipe)
     tets.training_setup(opt)
     active_deformation_mode = "vertex" if args.projection_vertex_steps else args.deformation_mode
@@ -926,7 +951,7 @@ def main():
             global_transform=global_transform,
         )
         init_pred_occ = init_pred_pkg["render"]
-        init_dice_loss, init_l1_loss, init_occ_loss = _compute_occ_losses(init_pred_occ, gt_occ, args)
+        init_dice_loss, init_l1_loss, init_occ_loss = _compute_occ_losses(*observed_pair(init_pred_occ), args)
         if args.l1_union_margin is not None:
             init_l1_loss = (init_pred_occ-gt_occ).abs().sum()/denominator
             init_occ_loss = args.lambda_volume_dice*init_dice_loss + args.lambda_volume_l1*init_l1_loss
@@ -938,10 +963,12 @@ def main():
             roi_info["roi_origin_xyz"],
             global_transform=global_transform,
         )
-        init_hard_dice_score_roi = _hard_dice_from_occ(init_eval_pkg["render"], gt_occ, args.binary_thresh)
+        init_hard_dice_score_roi = _hard_dice_from_occ(*observed_pair(init_eval_pkg["render"]), args.binary_thresh)
         del init_eval_pkg
         init_full_volume_hard_dice_score = None
-        if args.save_final_volume and args.loss_roi_z_mode == "full":
+        if args.save_final_volume and valid_roi is not None:
+            pass  # Full-volume Dice is unobservable in this training input.
+        elif args.save_final_volume and args.loss_roi_z_mode == "full":
             init_full_volume_hard_dice_score = init_hard_dice_score_roi
         elif args.save_final_volume:
             init_gt_occ_full = torch.from_numpy(gt_mask_zyx).cuda().unsqueeze(0)
@@ -1026,6 +1053,9 @@ def main():
     stage_ends = {int(round(total_iterations*x)) for x in args.phase_breaks} | {total_iterations}
     if args.projection_weight > 0:
         stage_ends.update((args.projection_only_steps, args.projection_until))
+    sample_generator = None
+    if args.block_sample_fraction < 1:
+        sample_generator = torch.Generator(device=gt_occ.device).manual_seed(args.seed + 931)
     for iteration in progress_bar:
         if args.graph_nvp and graphed is None:
             from occtetheart.graph_nvp import capture_nvp
@@ -1081,6 +1111,7 @@ def main():
         projection_active, occupancy_active = phase_flags(
             iteration, args.projection_only_steps, args.projection_until, args.projection_weight)
         if occupancy_active:
+            allowed_blocks, sample_weights = active.select(args.block_sample_fraction, sample_generator) if active is not None else (None,None)
             pred_pkg = _forward_soft_volume_occ(
                 train_render_args,
                 tets,
@@ -1089,6 +1120,7 @@ def main():
                 roi_origin,
                 global_transform=global_transform,
                 vertices=render_vertices, active_only=active is not None,
+                allowed_block_mask=allowed_blocks,
             )
             if pred_pkg["stats"]["num_active_tetrahedra"] == 0:
                 raise RuntimeError("No tetrahedra in the training ROI. Check alignment, units and mesh coordinates.")
@@ -1101,7 +1133,7 @@ def main():
         profile_mark("occupancy")
         if occupancy_active:
             if active is not None:
-                dice_loss, l1_loss, occ_loss = active.losses(pred_occ, pred_pkg["block_ids"], args)
+                dice_loss, l1_loss, occ_loss = active.losses(pred_occ, pred_pkg["block_ids"], args, sample_weights)
             else:
                 dice_loss, l1_loss, occ_loss = _compute_occ_losses(pred_occ, gt_occ, args)
         else:
@@ -1190,6 +1222,7 @@ def main():
             ema_loss = 0.4 * values["total_loss"] + 0.6 * ema_loss
             snapshot = {
                 "iteration": int(iteration),
+                "elapsed_sec": float(time.perf_counter()-iterations_start),
                 **values,
                 "soft_dice_score": soft_dice_score,
                 "occupancy_active": occupancy_active,
@@ -1350,7 +1383,7 @@ def main():
             roi_info["roi_origin_xyz"],
             global_transform=global_transform,
         )
-        final_hard_dice_score_roi = _hard_dice_from_occ(final_roi_pred_pkg["render"], gt_occ, args.binary_thresh)
+        final_hard_dice_score_roi = _hard_dice_from_occ(*observed_pair(final_roi_pred_pkg["render"]), args.binary_thresh)
     initial_hard_dice_score_roi = float(loss_history[0]["hard_dice_score_roi"]) if loss_history else None
     initial_full_volume_hard_dice_score = (
         None
@@ -1471,6 +1504,9 @@ def main():
         "flip_mode": args.flip_mode,
         "flip_start": args.flip_start,
         "active_block_loss": args.active_block_loss,
+        "block_sample_fraction": args.block_sample_fraction,
+        "observed_z": args.observed_z,
+        "supervised_voxels": denominator,
         "l1_union_margin": args.l1_union_margin,
         "fixed_l1_denominator": denominator if active is not None else None,
         "nvp_tail_lr": args.nvp_tail_lr,
@@ -1528,6 +1564,13 @@ def main():
             gt_occ_full[0],
             args.binary_thresh,
         )
+        if observed_zyx is not None:
+            # The saved prediction remains the whole volume; only score observed
+            # samples. Preserve the explicit supervised mask for downstream tools.
+            final_outputs["observed_hard_dice_score"] = final_hard_dice_score_roi
+            final_outputs["hard_dice_score"] = final_hard_dice_score_roi
+            final_outputs["dice_domain"] = "observed_z_only"
+            np.save(Path(model_path)/"observed_mask.npy",observed_zyx)
         summary.update(final_outputs)
         summary["final_num_tetrahedra"] = int(final_pred_pkg["stats"]["num_tetrahedra"])
         summary["final_num_active_tetrahedra"] = int(final_pred_pkg["stats"]["num_active_tetrahedra"])

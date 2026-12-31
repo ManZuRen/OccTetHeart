@@ -286,7 +286,10 @@ def render_occ_volume_from_tetrahedra(
     max_pair_voxels: int = 4194304,
     occupancy_backend: str = "batched",
     active_only: bool = False,
+    allowed_block_mask: Optional[torch.Tensor] = None,
 ) -> dict:
+    if allowed_block_mask is not None and not active_only:
+        raise ValueError("Block selection requires active rendering")
     if active_only and occupancy_backend == "serial":
         raise ValueError("Active tiles require batched rendering")
     if vertices.ndim != 2 or vertices.shape[-1] != 3:
@@ -411,6 +414,22 @@ def render_occ_volume_from_tetrahedra(
     pair_block_xyz = block_min_xyz[pair_tetra_ids] + torch.stack([offset_x, offset_y, offset_z], dim=-1)
     block_linear = pair_block_xyz[:, 0] + grid_shape_x * (pair_block_xyz[:, 1] + grid_shape_y * pair_block_xyz[:, 2])
 
+    if allowed_block_mask is not None:
+        if (allowed_block_mask.dtype != torch.bool or allowed_block_mask.device != device
+            or allowed_block_mask.shape != (grid_shape_z*grid_shape_y*grid_shape_x,)):
+            raise ValueError("Invalid block selection mask")
+        keep = torch.nonzero(allowed_block_mask[block_linear],as_tuple=False).flatten()
+        block_linear = block_linear[keep]
+        pair_tetra_ids = pair_tetra_ids[keep]
+        total_pairs = keep.numel()
+        if not total_pairs:
+            return {"render":vertices.new_zeros((0,block_size_z*block_size_y*block_size_x)),
+                    "block_ids":block_linear,
+                    "stats":dict(num_tetrahedra=int(cells.shape[0]),num_active_tetrahedra=int(active_count),
+                                 num_nonempty_blocks=0,num_block_assignments=0,pair_voxels=0,
+                                 num_pair_batches=0,checkpoint_pair_batches=False,
+                                 occupancy_backend=occupancy_backend,
+                                 soft_boundary_width=float(effective_soft_width))}
     order = torch.argsort(block_linear)
     sorted_block_ids = block_linear[order]
     sorted_tetra_ids = pair_tetra_ids[order]

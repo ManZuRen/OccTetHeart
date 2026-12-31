@@ -139,3 +139,19 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/run_fourway_comparison.sh
 - GHD独立记录 basis_sec、registration_sec、optimizer_sec、fit_sec（前三项之和）、process_sec；其他方法保持原计时。过程耗时不包括视频编码。aggregate.csv 同时汇总 mean_fit_sec（GHD含基函数构建、CPD与优化）及 mean_process_sec（全进程，不含视频）。复用前校验输入、目标和连接关系，并且只复用相同学习率、迭代上限和 rebase 配置的体网格结果。若依赖缺失，按已有setup脚本补齐。
 
 - `runs/案例/occtetheart/nvp_motion.csv` 从真实保存的网格计算顶点均值位移(mm)、相对于初始包围盒对角线的位移、去除平均位移后的 RMS 局部形变(mm)，不额外增加训练 GPU 同步。默认包含第1步，后续每5步记录。GHD 的50步轨迹为同一 GHD 求解器的中间状态，并不是独立 DOPH 结果。
+
+## 无 Rebase：投影、分块、采样与稀疏切片
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/run_efficiency_sparse.sh --group dense
+CUDA_VISIBLE_DEVICES=0 bash scripts/run_efficiency_sparse.sh --group sparse
+# 全部一并运行：--group all；可用 --cases tube torus thin_tube 筛案例。
+# 用 --cases-root /已有官方对照目录/cases 重用完全相同的源网格和体素。
+# 相同 OUT 和参数追加 --resume；默认保存轨迹，追加 --videos 生成视频。
+```
+
+全部200步、仅NVP、LR .001→.0002、无rebase，原 fast-v1 不变。稠密：tile8/tile6/tile4（仅改变分块），proj02/proj04（6³、投影权重.2/.4，对照tile6的.1），sample50/sample25（6³、投影.1、每步分层选50%/25%有前景和纯背景空间块，保留每个所选块全部候选四面体；按实际入样概率加权Dice求和项与L1，Dice比值并非无偏）。块筛选在候选对展开后、排序和占据 CUDA 之前，节省占据前后向、不能省掉全网格形变或候选生成。
+
+稀疏：dense_occ、sparse3、sparse5 分块均1×6×6、投影关闭（防止MC在切片间生成虚假表面），后两组只每隔3/5个Z采样真实平面，包括已观测的空白平面。完整目标保留作测试，训练仅使用另存的观测NIfTI及 `--observed-z`；未观测体素既不作为背景也不参与Dice/L1，有效L1分母为观测体素数。最终输出完整体网格和预测，报告全体积、观测面、未观测面三种绕数Dice。不能用原稠密投影直接处理稀疏切片。
+
+结果目录 `$ROOT/outputs/efficiency_sparse_时间戳`；summary.csv、aggregate.csv、trajectory.csv、failures.csv，另存每组完整参数、最终MSH/OBJ、占据NIfTI及真实迭代网格。trajectory.csv 记录实际保存状态的累计训练耗时与几何Dice；几何评估和视频不计入训练时长。对同组选择最快、且精度/质量持平的配置，不预设随机采样一定更快。

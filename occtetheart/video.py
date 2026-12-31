@@ -16,7 +16,7 @@ from occtetheart.synthetic import rasterize_tets
 from occtetheart.visualize import surface
 
 
-def make_video(run, fps=12, winding_device=None):
+def make_video(run, fps=12, winding_device=None, evaluation_label=None):
     run=Path(run)
     meta=json.loads((run/"training_summary.json").read_text())
     paths=sorted((run/"trajectory").glob("iter_*.msh"))
@@ -25,7 +25,9 @@ def make_video(run, fps=12, winding_device=None):
         paths=sorted((run/"trajectory").glob("iter_*.obj"))
     if len(paths)<2:
         raise ValueError("No optimization trajectory. Rerun fit with --snapshot-every 1.")
-    gtpath=run/"gt_mask.nii.gz"
+    if meta.get("observed_z") is not None and evaluation_label is None:
+        raise ValueError("Sparse runs require explicit --evaluation-label for dense-truth video")
+    gtpath=Path(evaluation_label) if evaluation_label is not None else run/"gt_mask.nii.gz"
     ref=load_volume(gtpath if gtpath.exists() else meta["label_nifti"])
     gt=foreground(ref["array"],[1 if gtpath.exists() else meta["label_value"]]).transpose(2,1,0)
     method = meta.get("method") or ("OccTetHeart " + meta["preset"] if meta.get("preset") else "OccTetHeart")
@@ -148,7 +150,8 @@ if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run-dir",type=Path,required=True)
     p.add_argument("--fps",type=int,default=12)
+    p.add_argument("--evaluation-label",type=Path,help="Explicit held-out binary evaluation volume; never used in training")
     p.add_argument("--winding-device", help="Use common exact winding evaluator for each frame (cpu or cuda).")
     a=p.parse_args()
     if a.fps<=0: p.error("--fps must be positive")
-    make_video(a.run_dir,a.fps,a.winding_device)
+    make_video(a.run_dir,a.fps,a.winding_device,a.evaluation_label)

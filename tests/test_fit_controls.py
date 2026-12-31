@@ -44,6 +44,51 @@ class FitControls(unittest.TestCase):
         self.assertAlmostEqual(l1.item(),1.7/4)
         self.assertAlmostEqual(torch.autograd.grad(l1,pred)[0][0,0].item(),.25)
 
+    def test_sparse_selected_tiles_and_gradients(self):
+        args=SimpleNamespace(lambda_volume_dice=1.,lambda_volume_l1=.5)
+        gt=torch.zeros(1,7,9,11,dtype=torch.double)
+        gt[0,0,0,0]=1
+        gt[0,3,4,4]=1
+        gt[0,6,8,10]=1
+        valid=torch.zeros_like(gt,dtype=torch.bool)
+        valid[:,[0,3]]=True
+        v=torch.tensor([[3.,3.,2.],[5.1,3.,2.],[3.,5.,2.],[3.,3.,4.],
+                        [3.,3.,5.]],dtype=torch.double,requires_grad=True)
+        tile=(1,3,4)
+        kw=dict(vertices=v,cells=torch.tensor([[0,1,2,3],[0,1,2,4]]),
+                volume_shape_zyx=gt.shape[1:],voxel_spacing_xyz=(1.,1.,1.),
+                block_size=tile,block_pair_batch_size=2,soft_boundary_width=0.,alpha=16.)
+        dense=render(**kw)
+        active=ActiveBlocks(gt,tile,valid=valid)
+        block_mask,weights=active.select(1.)
+        self.assertIsNone(weights)
+        sparse=render(**kw,active_only=True,allowed_block_mask=block_mask)
+        self.assertTrue(block_mask[sparse["block_ids"]].all())
+        self.assertLessEqual(sparse["stats"]["pair_voxels"],dense["stats"]["pair_voxels"])
+        a=_compute_occ_losses(dense["render"][valid][None],gt[valid][None],args)
+        b=active.losses(sparse["render"],sparse["block_ids"],args)
+        torch.testing.assert_close(a,b)
+        torch.testing.assert_close(torch.autograd.grad(a[2],v),torch.autograd.grad(b[2],v))
+        # Unknown planes are ignored even when given arbitrary foreground labels.
+        modified=gt.clone(); modified[~valid]=1
+        torch.testing.assert_close(active.total,ActiveBlocks(modified,tile,valid=valid).total)
+
+    def test_stratified_sampling(self):
+        args=SimpleNamespace(lambda_volume_dice=1.,lambda_volume_l1=.5)
+        gt=torch.tensor([[[[1.,1.,0.,0.]]]])
+        a=ActiveBlocks(gt,(1,1,1))
+        sel,w=a.select(.5,torch.Generator().manual_seed(42))
+        self.assertEqual(sel.sum().item(),2)
+        self.assertEqual(w.sum().item(),4)
+        self.assertEqual((w*a.gt_by_block).sum().item(),2)
+        pred=torch.full((2,1),.25,requires_grad=True)
+        ids=torch.nonzero(sel).flatten()
+        d,l,_=a.losses(pred,ids,args,w)
+        expected=_compute_occ_losses(torch.full_like(gt,.25),gt,args)
+        torch.testing.assert_close((d,l),expected[:2])
+        _,missed,_=a.losses(pred[:0],ids[:0],args,w)
+        self.assertAlmostEqual(missed.item(),.5)
+
     def test_barrier(self):
         r=torch.tensor([1.,.2,.15,.05,.01,0.,-.01],dtype=torch.double,requires_grad=True)
         g=torch.autograd.grad(volume_barrier(r,.2),r)[0]
