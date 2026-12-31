@@ -25,8 +25,10 @@ class TestFourway(unittest.TestCase):
         self.assertEqual(args.projection_backend,"cuda")
         self.assertFalse(args.graph_nvp)
         self.assertFalse(args.optimize_global_transform)
-        self.assertEqual(opt.inn_lr_init,.0005)
-        self.assertAlmostEqual(args.nvp_tail_lr,.0001)
+        self.assertEqual(opt.inn_lr_init,.001)
+        self.assertEqual(args.rebase_every,opt.iterations)
+        self.assertEqual((opt.iterations-1)//args.rebase_every,0)
+        self.assertAlmostEqual(args.nvp_tail_lr,.0002)
         for m in ("ghd","vvf"):
             self.assertEqual(cmd[m][cmd[m].index("--case-dir")+1],"case")
         self.assertNotIn("doph",cmd)
@@ -51,8 +53,11 @@ class TestFourway(unittest.TestCase):
         self.assertTrue(matches_volume_protocol(s,"vvf",.0005,100))
         s=dict(preset="fast-v1",block_size_zyx=[8]*3,iterations=200,
                optimize_global_transform=False,optimizer_groups=["inn_network"],
-               inn_lr_init=.001,nvp_tail_lr=.0002,occupancy_backend="cuda_fused",graph_nvp=False)
+               inn_lr_init=.001,nvp_tail_lr=.0002,occupancy_backend="cuda_fused",graph_nvp=False,
+               rebase_every=100,rebase_count=1)
         self.assertFalse(matches_volume_protocol(s,"occtetheart",.0005,50))
+        self.assertFalse(matches_volume_protocol(s,"occtetheart",.001,50))
+        s.update(rebase_every=200,rebase_count=0)
         self.assertTrue(matches_volume_protocol(s,"occtetheart",.001,50))
 
     def test_official_target_bbox(self):

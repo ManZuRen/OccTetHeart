@@ -16,7 +16,11 @@ from occtetheart.benchmark_occupancy import study_command, validate_fit
 from occtetheart.benchmark_vvf_refine import FINAL, run_command, checked_mesh, check_target
 
 METHODS = ("occtetheart", "ghd", "vvf")
-DEFAULT_NVP_LR = .0005
+DEFAULT_NVP_LR = .001
+OCC_STEPS = 200
+# Training never rebases at its final iteration, so an interval equal to
+# the complete run disables rebasing without changing the core trainer.
+OCC_REBASE_EVERY = OCC_STEPS
 DEFAULT_GHD_STEPS = 200
 DEFAULT_VVF_STEPS = 50
 
@@ -28,6 +32,9 @@ def commands(case, out, meta, snapshot, surface_steps, surface_root, surface_pyt
     if "--no-optimize-global-transform" not in ours:
         ours += ["--no-optimize-global-transform"]
     ours[ours.index("--model-path")+1] = str(out/"occtetheart")
+    if int(ours[ours.index("--iterations")+1]) != OCC_STEPS:
+        raise ValueError("Unexpected fast-v1 iteration count")
+    ours[ours.index("--rebase-every")+1] = str(OCC_REBASE_EVERY)
     i = ours.index("--block-size")
     ours[i+1:i+4] = ["8"]*3
     result = {"occtetheart": ours}
@@ -45,11 +52,13 @@ def commands(case, out, meta, snapshot, surface_steps, surface_root, surface_pyt
 
 
 def matches_volume_protocol(summary, method, inn_lr, vvf_steps):
-    """Do not reuse completed runs with the old LR or iteration budget."""
+    """Do not reuse completed runs with a different LR, iteration budget or rebase policy."""
     if method == "occtetheart":
         return (summary.get("preset") == FAST_V1
                 and summary.get("block_size_zyx") == [8]*3
-                and summary.get("iterations") == 200
+                and summary.get("iterations") == OCC_STEPS
+                and summary.get("rebase_every") == OCC_REBASE_EVERY
+                and summary.get("rebase_count") == 0
                 and summary.get("optimize_global_transform") is False
                 and summary.get("optimizer_groups") == ["inn_network"]
                 and math.isclose(summary.get("inn_lr_init", -1), inn_lr)
@@ -153,8 +162,9 @@ def main():
     reuse = a.reuse_volume_from.resolve() if a.reuse_volume_from else None
     if reuse == out:
         p.error("Reuse source must be a different output directory")
-    protocol = dict(version="official-ghd-v2",reuse_volume_from=str(reuse) if reuse else None,cases={k:str(v) for k,v in cases.items()}, methods=list(METHODS),
-                    preset=FAST_V1, block_size=[8]*3, seed=42, occ_iterations=200,
+    protocol = dict(version="official-ghd-v3-no-rebase",reuse_volume_from=str(reuse) if reuse else None,cases={k:str(v) for k,v in cases.items()}, methods=list(METHODS),
+                    preset=FAST_V1, block_size=[8]*3, seed=42, occ_iterations=OCC_STEPS,
+                    occ_rebase_every=OCC_REBASE_EVERY, occ_rebase_count=0,
                     surface_iterations=a.surface_iterations, vvf_iteration_cap=a.vvf_iterations,
                     inn_lr=a.inn_lr,nvp_tail_lr=a.inn_lr*.2,optimize_global_transform=False,
                     snapshot_every=a.snapshot_every, threads=a.threads, device=a.device,
@@ -248,7 +258,8 @@ def main():
                         pred,metrics = evaluate(fitted.points,tets_of(fitted),ref,scale,gt,a.device)
                         write_obj(run/"final.obj",*surface(fitted))
                         if method=="occtetheart":
-                            validate_fit(run,"projection_occ",.1,a.inn_lr,200,"cuda")
+                            validate_fit(run,"projection_occ",.1,a.inn_lr,OCC_STEPS,"cuda",
+                                         rebase_every=OCC_REBASE_EVERY)
                             if not matches_volume_protocol(s,method,a.inn_lr,a.vvf_iterations):
                                 raise RuntimeError("Unexpected OccTetHeart preset or block size")
                             steps,opt=200,s["iterations_sec"]

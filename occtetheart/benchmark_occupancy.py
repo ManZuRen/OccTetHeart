@@ -102,9 +102,9 @@ def write_csv(path, rows):
         w.writerows(rows)
 
 
-def validate_fit(run, method, weight, lr, iterations=300, backend="cpu"):
+def validate_fit(run, method, weight, lr, iterations=300, backend="cpu", *, rebase_every=100):
     s=json.loads((run/"training_summary.json").read_text())
-    if (s["iterations"]!=iterations or s["rebase_count"]!=(iterations-1)//100 or s["optimize_global_transform"]
+    if (s["iterations"]!=iterations or s["rebase_count"]!=(iterations-1)//rebase_every or s["optimize_global_transform"]
         or set(s["optimizer_groups"])!={"inn_network"} or s["reference_trainable"]
         or s["deformation_code_trainable"] or not math.isclose(s["inn_lr_init"],lr)
         or s["loss_roi_z_mode"]!="full"
