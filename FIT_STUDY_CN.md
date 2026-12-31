@@ -24,3 +24,25 @@ CUDA_VISIBLE_DEVICES=0 OCC_SAMPLE_EVERY=5 python -m occtetheart.benchmark_occupa
 - summary.csv 看全域 winding_dice、RR05、MR05、neg、zero、fp/fn、首次非法步 first_invalid_step（空表示未检测到）、优化时间及 ms_per_step。pre_step_peak_neg 是更新前峰值，最后一步另看 neg。trajectory.csv 对比 base300 的第 200 步和 base200 终点。aggregate.csv 只汇总各组均成功的案例。失败看 failures.csv。每例 commands.json 保存完整参数。不要把出现翻转的高 Dice 当作可用结果。
 
 参考 [GHDHeart 示例](https://github.com/Luo-Yihao/GHDHeart/blob/main/Demo/example.py)、[DOPH 稀疏提取](https://github.com/Luo-Yihao/DOPH/blob/main/doph_sparse_pipeline.py)、[IPC 障碍函数](https://phys-sim-book.github.io/boundary-treatments/distance-barrier-for-nonpenetration/dist_barrier_formulation.html)。
+
+## CUDA 最近三角形投影
+
+沿用同一个 marching cubes 目标和面心最近三角形、点到平面损失。CUDA 后端仅替换每步 CPU KDTree/NumPy 最近点查询，目标 AABB 树在初始化时建立，以 warp 并行查询，使用 FP64 几何计算。最终损失和 autograd 保持原实现。默认仍为 CPU，单独 fit 加 `--projection-backend cuda` 且开启 surface projection 即可。首次调用会编译 PyTorch CUDA 扩展（需要已有 CUDA 12.4、C++ 编译器、ninja；无额外 Python 包）。
+
+```bash
+cd ~/projects/OccTetHeart
+git pull --ff-only origin codex/occtetheart-clean
+export CUDA_HOME=/usr/local/cuda-12.4
+export PATH="$CUDA_HOME/bin:$PATH"
+export ROOT=/mnt/nas/PrivateSpace/limingxuan/z/OccTetHeart
+export TORCH_EXTENSIONS_DIR="$ROOT/torch_extensions"
+mkdir -p "$TORCH_EXTENSIONS_DIR"
+export MAX_JOBS=4 CUDA_VISIBLE_DEVICES=0 OCC_SAMPLE_EVERY=5
+python -m tests.test_cuda_projection
+OUT="$ROOT/outputs/projection_cuda_$(date +%Y%m%d_%H%M%S)"
+python -m occtetheart.benchmark_occupancy --study projection_occ --arms combined200 cuda_combined200 --out "$OUT"
+```
+
+上面的两组只改变投影后端。单测输出六个案例的面心最近点、法向和顶点梯度一致性校验以及预热后的投影前向 wall-clock 中位耗时。训练比较看 summary.csv 的 projection_ms、ms_per_step、optimizer_sec、winding_dice、RR05、MR05、neg。
+
+可用 `--arms cuda_base300 cuda_base200 cuda_packed200 cuda_roi200 cuda_barrier200 cuda_lr200 cuda_combined200` 对照 CUDA 下的分项改动，也可以混合 CPU 与 CUDA 组，例如 packed200 cuda_packed200。普通 `--methods projection projection_occ occupancy vvf --projection-backend cuda` 仅改变前两个方法的投影后端。默认已有六个形状；`--case-dir` 可重复加入真实案例（仅稠密监督），`--seed` 可改变随机种子。若中断，使用相同命令、同一 OUT 并追加 `--resume`，已完成且保存了 benchmark_done.json 的组会跳过，未完成的组从初始网格重跑，保留旧目录。

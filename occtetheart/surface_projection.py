@@ -74,13 +74,16 @@ class SurfaceProjector:
             normals[start:start+len(p)] = self.normals[ids[best]]
         return closest, normals
 
+    def planes(self, centers):
+        q, n = self.nearest(centers.cpu().numpy())
+        return (torch.as_tensor(q, device=centers.device, dtype=centers.dtype),
+                torch.as_tensor(n, device=centers.device, dtype=centers.dtype))
+
     def loss(self, vertices, boundary_faces):
         # Fixed correspondences per optimizer step, but differentiable source
         # vertices. Each source face shares the target tangent plane.
         xyz = vertices[boundary_faces]
         if not len(xyz):
             raise ValueError("No source boundary faces")
-        q, n = self.nearest(xyz.detach().mean(dim=1).cpu().numpy())
-        q = torch.as_tensor(q, device=xyz.device, dtype=xyz.dtype)
-        n = torch.as_tensor(n, device=xyz.device, dtype=xyz.dtype)
+        q, n = self.planes(xyz.detach().mean(dim=1))
         return (((xyz-q[:, None])*n[:, None]).sum(dim=-1)/self.spacing).square().mean()

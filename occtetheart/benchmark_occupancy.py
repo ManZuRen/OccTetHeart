@@ -48,11 +48,20 @@ STUDY = {
 }
 
 
+# Optional CUDA arms mirror the existing controls without changing old defaults.
+CUDA_STUDY = {"cuda_"+name: settings for name, settings in STUDY.items()}
+ALL_STUDY = {**STUDY, **CUDA_STUDY}
+
+
 def study_command(case, out, meta, name, seed, lr, weight, snapshot, method):
-    steps, packed, roi, barrier, decay = STUDY[name]
+    steps, packed, roi, barrier, decay = ALL_STUDY[name]
+    if name in CUDA_STUDY and method != "projection_occ":
+        raise ValueError("CUDA projection arms require projection_occ")
     cmd = fit_command(case, out, meta, method, seed, lr, weight, snapshot, steps)
     cmd[cmd.index("--model-path")+1] = str(out/name)
     cmd += ["--track-volumes"]
+    if name in CUDA_STUDY:
+        cmd += ["--projection-backend","cuda"]
     if packed:
         cmd += ["--active-block-loss"]
     if roi:
@@ -73,7 +82,7 @@ def write_csv(path, rows):
         w.writerows(rows)
 
 
-def validate_fit(run, method, weight, lr, iterations=300):
+def validate_fit(run, method, weight, lr, iterations=300, backend="cpu"):
     s=json.loads((run/"training_summary.json").read_text())
     if (s["iterations"]!=iterations or s["rebase_count"]!=(iterations-1)//100 or s["optimize_global_transform"]
         or set(s["optimizer_groups"])!={"inn_network"} or s["reference_trainable"]
@@ -81,6 +90,8 @@ def validate_fit(run, method, weight, lr, iterations=300):
         or s["loss_roi_z_mode"]!="full"
         or s.get("projection_kind","surface")!=("occupancy-profile" if method=="profile_occ" else "surface")):
         raise RuntimeError(f"Unexpected training configuration: {run}")
+    if method in ("projection_occ", "projection") and s.get("projection_backend","cpu") != backend:
+        raise RuntimeError(f"Wrong projection backend: {run}")
     hist=[json.loads(x) for x in (run/"loss_history.jsonl").read_text().splitlines()][1:]
     if len(hist)!=iterations:
         raise RuntimeError(f"Incomplete training: {run}")
@@ -102,10 +113,13 @@ def main():
     p.add_argument("--case-dir",type=Path,action="append",default=[],
                    help="Add an existing case containing source_local.msh, target.nii.gz, demo.json. Repeat for multiple.")
     p.add_argument("--out",type=Path)
+    p.add_argument("--resume",action="store_true",help="Reuse completed arms in the same --out directory.")
     p.add_argument("--methods",nargs="+",choices=ALL_METHODS,default=METHODS)
     p.add_argument("--study", choices=("projection_occ","occupancy"),
                    help="Controlled 300/200 step study; fixed steps per arm.")
-    p.add_argument("--arms", nargs="+", choices=tuple(STUDY))
+    p.add_argument("--arms", nargs="+", choices=tuple(ALL_STUDY))
+    p.add_argument("--projection-backend",choices=("cpu","cuda"),default="cpu",
+                   help="Surface correspondence search for ordinary --methods; study arms select their own backend.")
     p.add_argument("--iterations",type=int,default=300)
     p.add_argument("--inn-lr",type=float,default=.001)
     p.add_argument("--projection-weight",type=float,default=.1)
@@ -115,14 +129,20 @@ def main():
     p.add_argument("--eval-device",default="cuda")
     p.add_argument("--visualize",action="store_true")
     a=p.parse_args()
+    if a.resume and a.out is None:
+        p.error("--resume requires --out")
     if a.arms and not a.study:
         p.error("--arms requires --study")
     if a.study:
+        if a.projection_backend != "cpu":
+            p.error("Use cuda_* arms to select CUDA for a study")
         if a.methods != METHODS or a.iterations != 300:
             p.error("--study selects its own steps and methods")
         a.methods = a.arms or list(STUDY)
         if len(set(a.methods)) != len(a.methods):
             p.error("Duplicate study arm")
+    if a.study=="occupancy" and any(m in CUDA_STUDY for m in a.methods):
+        p.error("CUDA projection arms require --study projection_occ")
     if (not all(math.isfinite(x) and x>0 for x in (a.inn_lr,a.projection_weight))
         or a.snapshot_every<0 or a.threads<1 or a.iterations<3):
         p.error("Invalid weights, snapshot interval or thread count")
@@ -131,21 +151,33 @@ def main():
     from occtetheart.volume_baseline import evaluate,tets_of,save_mask,quality
     root=Path(os.getenv("ROOT","/mnt/nas/PrivateSpace/limingxuan/z/OccTetHeart"))
     out=(a.out or root/"outputs"/datetime.now().strftime("occupancy_bench_%Y%m%d_%H%M%S")).resolve()
-    out.mkdir(parents=True,exist_ok=False)
+    if a.resume:
+        if not (out/"protocol.json").is_file():
+            p.error("No saved protocol in --out")
+    else:
+        out.mkdir(parents=True,exist_ok=False)
     print(f"[output] {out}",flush=True)
     selected=a.cases if a.cases is not None else ([] if a.case_dir else BENCHMARK_CASES)
-    cases={name:make_demo(out/"cases"/name,name) for name in selected}
+    cases={name:out/"cases"/name if a.resume else make_demo(out/"cases"/name,name) for name in selected}
     for folder in a.case_dir:
         folder=folder.resolve()
         if folder.name in cases:
             p.error(f"Duplicate case name: {folder.name}")
         cases[folder.name]=folder
-    (out/"protocol.json").write_text(json.dumps(dict(methods=a.methods, study=a.study,
-        nvp_steps={m:STUDY[m][0] for m in a.methods} if a.study else a.iterations,
+    protocol=dict(methods=list(a.methods), study=a.study,
+        snapshot_every=a.snapshot_every, threads=a.threads, eval_device=a.eval_device, visualize=a.visualize,
+        sample_every=os.getenv("OCC_SAMPLE_EVERY","0"),
+        nvp_steps={m:ALL_STUDY[m][0] for m in a.methods} if a.study else a.iterations,
         vvf_outer_iteration_cap=100, projection_weight=a.projection_weight, inn_lr=a.inn_lr,
+        projection_backend={m: ("cuda" if m in CUDA_STUDY else "cpu") if a.study else a.projection_backend for m in a.methods},
         quality_weights=[.05,.2,1.], seed=a.seed, rebase_every=100,
         dice="full-volume voxel-center winding threshold .5, no smoothing",
-        cases={k:str(v) for k,v in cases.items()}),indent=2))
+        cases={k:str(v) for k,v in cases.items()})
+    if a.resume:
+        if protocol != json.loads((out/"protocol.json").read_text()):
+            p.error("Resume requires the original protocol and options (including OCC_SAMPLE_EVERY)")
+    else:
+        (out/"protocol.json").write_text(json.dumps(protocol,indent=2))
     rows,curve,failures=[],[],[]
     def flush():
         write_csv(out/"summary.csv",rows)
@@ -153,7 +185,7 @@ def main():
         write_csv(out/"failures.csv",failures)
     for name,case in cases.items():
         case_out=out/"runs"/name
-        case_out.mkdir(parents=True)
+        case_out.mkdir(parents=True,exist_ok=a.resume)
         meta=json.loads((case/"demo.json").read_text())
         if meta.get("source_space","local")!="local":
             raise ValueError(f"Case source must already be local: {case}")
@@ -181,7 +213,7 @@ def main():
                 optimizer_sec=optimizer_sec,process_sec=process_sec,
                 pre_step_peak_neg=profile.get("peak_neg"), first_invalid_step=profile.get("first_invalid"),
                 l1_denominator=profile.get("denominator"), ms_per_step=profile.get("ms_step"),
-                projection_ms=profile.get("projection"),occupancy_ms=profile.get("occupancy"),
+                projection_backend=profile.get("projection_backend"), projection_ms=profile.get("projection"),occupancy_ms=profile.get("occupancy"),
                 backward_ms=profile.get("backward"),profile_active_fraction=profile.get("active_fraction"),
                 profile_matched_fraction=profile.get("matched_fraction"),
                 run=str(run or ""))
@@ -197,11 +229,29 @@ def main():
                      "--threads",str(a.threads),"--device",a.eval_device,"--no-visualize"]
             else:
                 cmd=fit_command(case,case_out,meta,method,a.seed,a.inn_lr,a.projection_weight,a.snapshot_every,a.iterations)
+                if a.projection_backend=="cuda" and method in ("projection","projection_occ"):
+                    cmd += ["--projection-backend","cuda"]
             commands[method]=cmd
         (case_out/"commands.json").write_text(json.dumps(commands,indent=2))
         for method,cmd in commands.items():
-            steps = STUDY[method][0] if a.study else a.iterations
+            steps = ALL_STUDY[method][0] if a.study else a.iterations
             run=case_out/method
+            done = run/"benchmark_done.json"
+            if a.resume and done.is_file():
+                saved=json.loads(done.read_text())
+                rows.append(saved["final"])
+                curve.extend(saved["curve"])
+                flush()
+                print(f"[resume] {name} / {method} already complete",flush=True)
+                continue
+            if a.resume and run.exists():
+                # Preserve incomplete runs, rather than mix old trajectory frames with new ones.
+                archive=case_out/"interrupted"/f"{method}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
+                archive.parent.mkdir(parents=True,exist_ok=True)
+                run.rename(archive)
+                log=case_out/f"{method}.log"
+                if log.exists():
+                    log.rename(archive/"benchmark.log")
             print(f"[case] {name} / {method}",flush=True)
             try:
                 seconds=run_command(cmd,case_out/f"{method}.log")
@@ -216,13 +266,16 @@ def main():
                     soft=None
                     profile={}
                 else:
-                    s=validate_fit(run,a.study or method,a.projection_weight,a.inn_lr,steps)
+                    backend = ("cuda" if method in CUDA_STUDY else "cpu") if a.study else a.projection_backend
+                    s=validate_fit(run,a.study or method,a.projection_weight,a.inn_lr,steps,backend)
                     opt=s["iterations_sec"]
                     it=steps
                     soft=s.get("hard_dice_score")
                     profile=dict(s.get("sampled_phase_ms",{}))
+                    profile["projection_backend"]=s.get("projection_backend")
+                    profile["ms_step"]=s.get("ms_per_step")
                     if a.study:
-                        _, packed, roi, barrier, decay = STUDY[method]
+                        _, packed, roi, barrier, decay = ALL_STUDY[method]
                         if (s["active_block_loss"] != packed or s["l1_union_margin"] != (2 if roi else None)
                             or s["flip_mode"] != ("log" if barrier else "relu")
                             or s["nvp_tail_lr"] != (a.inn_lr*.2 if decay else None)):
@@ -249,6 +302,9 @@ def main():
                             _,r=metrics(path)
                             individual_curve.append(row(method,step,r,run))
                 individual_curve.append(final)
+                temp=run/"benchmark_done.json.partial"
+                temp.write_text(json.dumps(dict(final=final,curve=individual_curve)))
+                temp.replace(done)
                 rows.append(final)
                 curve.extend(individual_curve)
                 print(f"[result] {name}/{method} winding_dice={res['geometric_dice']:.6f} "

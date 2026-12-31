@@ -93,6 +93,8 @@ def parse_args():
     parser.add_argument("--binary-thresh", type=float, default=0.5, help="Threshold used for hard Dice export.")
     parser.add_argument("--lambda-volume-dice", type=float, default=1.0, help="Weight of the 3D Dice loss.")
     parser.add_argument("--lambda-volume-l1", type=float, default=0.5, help="Weight of the L1 loss on the rendered occupancy volume.")
+    parser.add_argument("--projection-backend", choices=("cpu","cuda"), default="cpu",
+                        help="Nearest-triangle search only. CUDA compiles on first use.")
     parser.add_argument("--projection-weight", type=float, default=0.)
     parser.add_argument("--projection-kind", choices=("surface","occupancy-profile"), default="surface")
     parser.add_argument("--profile-radius", type=float, default=5.)
@@ -757,6 +759,8 @@ def main():
         and args.projection_until > 0
     ):
         raise ValueError("Expected 0 <= projection-only-steps <= projection-until <= iterations.")
+    if args.projection_backend == "cuda" and (args.projection_weight <= 0 or args.projection_kind != "surface"):
+        raise ValueError("CUDA projection needs a positive weight and surface projection.")
     if args.projection_weight > 0 and args.projection_kind == "occupancy-profile":
         if args.projection_only_steps or args.loss_roi_z_mode != "full":
             raise ValueError("Occupancy-profile projection requires simultaneous occupancy and full ROI")
@@ -835,9 +839,12 @@ def main():
     projector = None
     if args.projection_weight > 0:
         if args.projection_kind == "surface":
-            from occtetheart.surface_projection import SurfaceProjector
-            projector = SurfaceProjector.from_mask(gt_mask_zyx, volume, args.target_rescale, spacing_xyz)
-            print(f"[projection] source_faces={len(tets.boundary_face_indices)} "
+            if args.projection_backend == "cuda":
+                from occtetheart.cuda_projection import CudaSurfaceProjector as Projector
+            else:
+                from occtetheart.surface_projection import SurfaceProjector as Projector
+            projector = Projector.from_mask(gt_mask_zyx, volume, args.target_rescale, spacing_xyz)
+            print(f"[projection] backend={args.projection_backend} source_faces={len(tets.boundary_face_indices)} "
                   f"target_faces={len(projector.tri)} weight={args.projection_weight:g} "
                   f"projection_only=1:{args.projection_only_steps} "
                   f"projection_until={args.projection_until}", flush=True)
@@ -1334,6 +1341,7 @@ def main():
         "iterations": total_iterations,
         "projection_weight": args.projection_weight,
         "projection_kind": args.projection_kind,
+        "projection_backend": args.projection_backend if args.projection_weight > 0 and args.projection_kind == "surface" else None,
         "profile_radius": args.profile_radius,
         "profile_samples": args.profile_samples,
         "profile_near": args.profile_near,
