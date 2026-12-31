@@ -1,0 +1,241 @@
+"""Six-case dense-mask comparison with actual trajectories and common winding Dice."""
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from datetime import datetime
+from statistics import mean
+
+from occtetheart.presets import FAST_V1, FAST_V1_ARM
+from occtetheart.synthetic import BENCHMARK_CASES
+from occtetheart.benchmark_occupancy import study_command, validate_fit
+from occtetheart.benchmark_vvf_refine import FINAL, run_command, checked_mesh, check_target
+
+METHODS = ("occtetheart", "ghd", "doph", "vvf")
+
+
+def commands(case, out, meta, snapshot, surface_steps, surface_root, surface_python, threads, device):
+    ours = study_command(case, out, meta, FAST_V1_ARM, 42, .001, .1, snapshot, "projection_occ")
+    ours[ours.index("--model-path")+1] = str(out/"occtetheart")
+    i = ours.index("--block-size")
+    ours[i+1:i+4] = ["8"]*3
+    result = {"occtetheart": ours}
+    for method in ("ghd", "doph"):
+        result[method] = [surface_python, "-m", "occtetheart.surface_baseline",
+                          "--method", method, "--case-dir", str(case),
+                          "--output-dir", str(out/method), "--third-party-root", str(surface_root),
+                          "--iterations", str(surface_steps), "--snapshot-every", str(snapshot),
+                          "--device", device, "--seed", "42"]
+    result["vvf"] = [sys.executable, "-m", "occtetheart", "volume-baseline",
+                     "--case-dir", str(case), "--output-dir", str(out/"vvf"),
+                     "--solver-iterations", "100", "--threads", str(threads),
+                     "--device", device, "--trajectory", "--no-visualize"]
+    return result
+
+
+def write_csv(path, rows):
+    if rows:
+        with path.open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+    elif path.exists():
+        path.unlink()
+
+
+def atomic_json(path, value):
+    temp = path.with_suffix(path.suffix+".partial")
+    temp.write_text(json.dumps(value, indent=2))
+    temp.replace(path)
+
+
+def montage(case_out):
+    videos = [case_out/m/"optimization.mp4" for m in METHODS]
+    if not all(p.is_file() for p in videos):
+        raise RuntimeError("One or more individual MP4 videos missing")
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-filter_complex_threads", "1"]
+    for p in videos:
+        cmd += ["-i", str(p)]
+    filters = ";".join(f"[{i}:v]scale=840:420,setsar=1[v{i}]" for i in range(4))
+    filters += ";[v0][v1][v2][v3]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0:shortest=0[v]"
+    cmd += ["-filter_complex", filters, "-map", "[v]", "-c:v", "libx264",
+            "-pix_fmt", "yuv420p", str(case_out/"comparison.mp4")]
+    run_command(cmd, case_out/"comparison_video.log")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--cases", nargs="+", choices=BENCHMARK_CASES, default=list(BENCHMARK_CASES))
+    p.add_argument("--cases-root", type=Path, help="Reuse previously generated identical case directories")
+    p.add_argument("--snapshot-every", type=int, default=5)
+    p.add_argument("--surface-iterations", type=int, default=200)
+    p.add_argument("--threads", type=int, default=8)
+    p.add_argument("--device", default="cuda:0")
+    p.add_argument("--surface-python", default=os.getenv("SURFACE_PY", sys.executable))
+    p.add_argument("--surface-root", type=Path, default=Path(os.environ.get("OCC_SURFACE_ROOT",
+                   "/mnt/nas/PrivateSpace/limingxuan/z/OccTetHeart/third_party")))
+    p.add_argument("--resume", action="store_true")
+    a = p.parse_args()
+    if min(a.snapshot_every,a.surface_iterations,a.threads) < 1 or len(set(a.cases)) != len(a.cases):
+        p.error("Invalid snapshot interval, iterations, threads or duplicate cases")
+    import meshio
+    import numpy as np
+    from occtetheart.demo import make_demo
+    from occtetheart.geometry import load_volume, foreground
+    from occtetheart.visualize import surface
+    from occtetheart.volume_baseline import evaluate, winding_mask, save_mask, tets_of, write_obj, connectivity_signature
+
+    out = a.out.resolve()
+    out.mkdir(parents=True, exist_ok=a.resume)
+    cases = {name: (a.cases_root.resolve() if a.cases_root else out/"cases")/name for name in a.cases}
+    protocol = dict(cases={k:str(v) for k,v in cases.items()}, methods=list(METHODS),
+                    preset=FAST_V1, block_size=[8]*3, seed=42, occ_iterations=200,
+                    surface_iterations=a.surface_iterations, vvf_iteration_cap=100,
+                    snapshot_every=a.snapshot_every, threads=a.threads, device=a.device,
+                    surface_python=a.surface_python, surface_root=str(a.surface_root.resolve()),
+                    sample_every=os.getenv("OCC_SAMPLE_EVERY","0"),
+                    winding="abs solid angle / 4pi >= .5 on original voxel centers")
+    if a.resume:
+        if json.loads((out/"protocol.json").read_text()) != protocol:
+            p.error("Resume requires the same options and input paths")
+    else:
+        atomic_json(out/"protocol.json", protocol)
+    rows, curves, failures = [], [], []
+    print(f"[output] {out}", flush=True)
+    for name, case in cases.items():
+        if not case.exists() and not a.cases_root:
+            make_demo(case, name)
+        meta = json.loads((case/"demo.json").read_text())
+        if meta.get("source_space","local") != "local":
+            raise ValueError("A comparison case must contain an already aligned local mesh")
+        ref = load_volume(case/"target.nii.gz")
+        gt = foreground(ref["array"], [meta["label_value"]])
+        scale = meta["scale"]
+        original = checked_mesh(case/"source_local.msh")
+        case_out = out/"runs"/name
+        case_out.mkdir(parents=True,exist_ok=a.resume)
+        _, initial = evaluate(original.points,tets_of(original),ref,scale,gt,a.device)
+        def row(method, metrics, steps, opt=None, process=None, run=None, timing=None):
+            return dict(case=name,method=method,iteration=steps,
+                output_type="surface" if method in ("ghd","doph") else "tetrahedral",
+                winding_dice=metrics["geometric_dice"],
+                fp=metrics["false_positive_voxels"],fn=metrics["false_negative_voxels"],
+                RR05=metrics.get("radius_ratio_p05"),MR05=metrics.get("mean_ratio_p05"),
+                RR50=metrics.get("radius_ratio_p50"),MR50=metrics.get("mean_ratio_p50"),
+                RR_lt_02=metrics.get("radius_ratio_lt_0p2_count"),
+                neg=metrics.get("negative_signed_volume_count"),zero=metrics.get("zero_signed_volume_count"),
+                optimizer_sec=opt,process_sec=process,timing_scope=timing,
+                run=str(run or ""),video=str(run/"optimization.mp4") if run else "")
+        rows.append(row("initial",initial,0))
+        cmds = commands(case,case_out,meta,a.snapshot_every,a.surface_iterations,
+                        a.surface_root.resolve(),a.surface_python,a.threads,a.device)
+        atomic_json(case_out/"commands.json",cmds)
+        for method, cmd in cmds.items():
+            run = case_out/method
+            done = run/"comparison_done.json"
+            fit_done = run/"fit_process.json"
+            try:
+                if done.is_file():
+                    record = json.loads(done.read_text())
+                else:
+                    if not fit_done.is_file():
+                        if run.exists():
+                            archive=case_out/"interrupted"/f"{method}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
+                            archive.parent.mkdir(exist_ok=True)
+                            run.rename(archive)
+                        process = run_command(cmd,case_out/f"{method}.log")
+                        atomic_json(fit_done,dict(process_sec=process))
+                    process = json.loads(fit_done.read_text())["process_sec"]
+                    s = json.loads((run/"training_summary.json").read_text())
+                    check_target(run/"gt_mask.nii.gz",ref,gt)
+                    if method in ("ghd","doph"):
+                        expected_v,expected_f = surface(original)
+                        first = meshio.read(run/"trajectory/iter_000000.obj")
+                        fitted = meshio.read(run/"final.obj")
+                        f0, ff = first.get_cells_type("triangle"), fitted.get_cells_type("triangle")
+                        if (first.points.shape != expected_v.shape or not np.allclose(first.points,expected_v,atol=1e-6,rtol=1e-5)
+                            or not np.array_equal(connectivity_signature(f0),connectivity_signature(expected_f))
+                            or fitted.points.shape != first.points.shape or not np.array_equal(connectivity_signature(ff),connectivity_signature(f0))
+                            or not np.isfinite(fitted.points).all()):
+                            raise RuntimeError("Surface baseline changed initial geometry or surface connectivity")
+                        pred = winding_mask(fitted.points,ff,ref,scale,gt.shape,a.device)
+                        tp = int((pred & gt).sum())
+                        metrics = dict(geometric_dice=2*tp/max(1,int(pred.sum()+gt.sum())),
+                                       false_positive_voxels=int(pred.sum())-tp,false_negative_voxels=int(gt.sum())-tp)
+                        steps,opt = s["iterations"],s["optimizer_wall_time_sec"]
+                        if steps!=a.surface_iterations:
+                            raise RuntimeError("Unexpected surface iteration count")
+                        timing = "optimizer only; excludes exact evaluation and snapshots"
+                    else:
+                        checked_mesh(run/"tetra_initial_local.msh",original,same_points=True)
+                        fitted = checked_mesh(run/FINAL,original)
+                        pred,metrics = evaluate(fitted.points,tets_of(fitted),ref,scale,gt,a.device)
+                        write_obj(run/"final.obj",*surface(fitted))
+                        if method=="occtetheart":
+                            validate_fit(run,"projection_occ",.1,.001,200,"cuda")
+                            if (s["preset"]!=FAST_V1 or s["block_size_zyx"]!=[8]*3 or
+                                    s["occupancy_backend"]!="cuda_fused" or s["graph_nvp"]):
+                                raise RuntimeError("Unexpected OccTetHeart preset or block size")
+                            steps,opt=200,s["iterations_sec"]
+                            timing="training loop; includes rebase and mesh snapshots"
+                        else:
+                            if s["solver_iteration_cap"]!=100 or not s["connectivity_preserved"]:
+                                raise RuntimeError("Unexpected VVF settings")
+                            steps,opt=s["logged_outer_iterations"],s["optimizer_wall_time_sec"]
+                            timing=s["optimizer_timing_scope"]
+                    save_mask(run/"pred_mask_geometric.nii.gz",pred,ref)
+                    atomic_json(run/"geometric.json",metrics)
+                    record=row(method,metrics,steps,opt,process,run,timing)
+                    atomic_json(done,record)
+                rows.append(record)
+                write_csv(out/"summary.csv",rows)
+                print(f"[result] {name}/{method}: Dice={record['winding_dice']:.6f}, sec={record['optimizer_sec']:.3f}",flush=True)
+                video_done=run/"video_done.json"
+                if not video_done.is_file() or not (run/"optimization.mp4").is_file():
+                    run_command([sys.executable,"-m","occtetheart","video","--run-dir",str(run),
+                                 "--winding-device",a.device],case_out/f"{method}_video.log")
+                trajectory=json.loads((run/"trajectory_dice.json").read_text())
+                if abs(trajectory[-1]["geometric_dice"]-record["winding_dice"])>1e-6:
+                    raise RuntimeError("Video endpoint does not agree with common geometric Dice")
+                atomic_json(video_done,dict(frames=len(trajectory),winding_dice=trajectory[-1]["geometric_dice"]))
+                curves.extend(dict(case=name,method=method,iteration=r["iteration"],
+                    winding_dice=r["geometric_dice"],fp=r["false_positive_voxels"],
+                    fn=r["false_negative_voxels"],neg=r["negative_tets"],zero=r["zero_tets"])
+                    for r in trajectory)
+                write_csv(out/"trajectory.csv",curves)
+            except Exception as e:
+                failures.append(dict(case=name,method=method,error=str(e)))
+                print(f"[failed] {name}/{method}: {e}",flush=True)
+                write_csv(out/"failures.csv",failures)
+        try:
+            montage(case_out)
+        except Exception as e:
+            failures.append(dict(case=name,method="comparison_video",error=str(e)))
+            write_csv(out/"failures.csv",failures)
+    by_case={name:{r["method"]:r for r in rows if r["case"]==name} for name in cases}
+    complete=[name for name,d in by_case.items() if all(m in d for m in METHODS)]
+    aggregate=[]
+    for m in METHODS:
+        rr=[by_case[n][m] for n in complete]
+        if rr:
+            aggregate.append(dict(method=m,complete_cases=len(rr),total_cases=len(cases),
+                mean_winding_dice=mean(r["winding_dice"] for r in rr),
+                mean_RR05=mean(r["RR05"] for r in rr) if rr[0]["RR05"] is not None else None,
+                mean_MR05=mean(r["MR05"] for r in rr) if rr[0]["MR05"] is not None else None,
+                cases_with_invalid=sum(bool(r["neg"] or r["zero"]) for r in rr) if rr[0]["neg"] is not None else None,
+                mean_optimizer_sec=mean(r["optimizer_sec"] for r in rr)))
+    write_csv(out/"summary.csv",rows)
+    write_csv(out/"aggregate.csv",aggregate)
+    write_csv(out/"trajectory.csv",curves)
+    write_csv(out/"failures.csv",failures)
+    print(f"[ok] {out}/summary.csv; complete fitted cases {len(complete)}/{len(cases)}",flush=True)
+    if failures or len(complete)!=len(cases):
+        raise SystemExit("Incomplete comparison; inspect failures.csv and logs, then resume")
+
+
+if __name__ == "__main__":
+    main()

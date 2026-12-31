@@ -51,8 +51,9 @@ clone_pin https://github.com/BrunoLevy/geogram.git "$CLONE_GEO" 72bfd854d4fb6bac
 git -C "$CLONE_GEO" submodule update --init --recursive
 "$CMAKE" -S scripts/vvf -B "$THIRD/build" -DVVF_SOURCE="$THIRD/Mesh_optimization" \
   -DFETCHCONTENT_SOURCE_DIR_GEOGRAM="$CLONE_GEO" -DCMAKE_BUILD_TYPE=Release "${EIGEN_ARGS[@]}"
-"$CMAKE" --build "$THIRD/build" --target geogram_smooth geogram_smooth_capped -j "$JOBS"
+"$CMAKE" --build "$THIRD/build" --target geogram_smooth geogram_smooth_capped geogram_smooth_trajectory -j "$JOBS"
 test -x "$THIRD/build/bin/geogram_smooth"
 test -x "$THIRD/build/bin/geogram_smooth_capped"
+test -x "$THIRD/build/bin/geogram_smooth_trajectory"
 git -C "$THIRD/Mesh_optimization" rev-parse HEAD > "$THIRD/build/upstream_commit.txt"
 echo "[ok] solver=$THIRD/build/bin/geogram_smooth"

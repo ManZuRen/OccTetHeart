@@ -7,6 +7,7 @@ and exports the ordinary OccTetHeart visualization artifacts.
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import time
@@ -113,10 +114,10 @@ def quality(v, c):
                 zero_signed_volume_count=int((vol == 0).sum()))
 
 
-def evaluate(v, c, ref, scale, gt, device):
-    pts = _make_grid_points_zyx(gt.shape, grid_origin(ref["size_xyz"], grid_spacing(ref, scale)),
+def winding_mask(sv, sf, ref, scale, shape_zyx, device):
+    """Common geometric evaluator for both volume boundaries and surface meshes."""
+    pts = _make_grid_points_zyx(shape_zyx, grid_origin(ref["size_xyz"], grid_spacing(ref, scale)),
                               grid_spacing(ref, scale))
-    sv, sf = surface(meshio.Mesh(v, [("tetra", c)]))
     # Under a closed boundary model, points outside its AABB have zero occupancy.
     # Add tiny slack for boundary points and use the project's common winding evaluator.
     keep = ((pts >= sv.min(0)-1e-10) & (pts <= sv.max(0)+1e-10)).all(1)
@@ -126,7 +127,12 @@ def evaluate(v, c, ref, scale, gt, device):
             pred[keep] = points_inside_closed_surface(pts[keep], sv, sf, 2048, 256, .5)
         else:
             pred[keep] = points_inside_closed_surface_torch(pts[keep], sv, sf, 2048, 256, .5, device)
-    pred = pred.reshape(gt.shape)
+    return pred.reshape(shape_zyx)
+
+
+def evaluate(v, c, ref, scale, gt, device):
+    sv, sf = surface(meshio.Mesh(v, [("tetra", c)]))
+    pred = winding_mask(sv, sf, ref, scale, gt.shape, device)
     tp = int((pred & gt).sum())
     fp, fn = int(pred.sum())-tp, int(gt.sum())-tp
     return pred, dict(geometric_dice=2*tp/max(1, 2*tp+fp+fn),
@@ -156,6 +162,7 @@ def main():
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--prepare-only", action="store_true")
     p.add_argument("--no-visualize", action="store_true")
+    p.add_argument("--trajectory", action="store_true", help="Record actual VVF outer-iteration states using its monitoring callback.")
     a = p.parse_args()
     if a.threads < 1 or a.solver_iterations < 1:
         p.error("--threads and --solver-iterations must be positive")
@@ -194,13 +201,13 @@ def main():
         print("[prepared]", out)
         return
     root = Path(os.environ.get("VVF_ROOT", "/mnt/nas/PrivateSpace/limingxuan/z/OccTetHeart/third_party/vvf"))
-    binary_name = "geogram_smooth" if a.solver_iterations == 100 else "geogram_smooth_capped"
+    binary_name = "geogram_smooth_trajectory" if a.trajectory else ("geogram_smooth" if a.solver_iterations == 100 else "geogram_smooth_capped")
     binary = (a.binary or root/"build/bin"/binary_name).resolve()
     if not binary.is_file():
         raise FileNotFoundError(f"Solver missing: {binary}. Run scripts/setup_volume_baseline.sh")
     env = dict(os.environ, OMP_NUM_THREADS=str(a.threads))
     solver_cmd = [str(binary), str(out/"source.mesh"), str(out/"target.obj")]
-    if a.solver_iterations != 100:
+    if a.trajectory or a.solver_iterations != 100:
         solver_cmd.append(str(a.solver_iterations))
     start = time.perf_counter()
     with (out/"solver.log").open("w") as log:
@@ -208,20 +215,44 @@ def main():
                        cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
     elapsed = time.perf_counter()-start
     solver_log = (out/"solver.log").read_text(errors="replace")
-    if a.solver_iterations != 100 and f"[occ-vvf] outer_iteration_cap={a.solver_iterations}\n" not in solver_log:
+    if (a.trajectory or a.solver_iterations != 100) and f"[occ-vvf] outer_iteration_cap={a.solver_iterations}\n" not in solver_log:
         raise RuntimeError("Capped VVF binary did not confirm the requested iteration cap")
     result = meshio.read(out/"output.mesh")
     final = validate_solver_output(out/"input.mesh", result, v, c)
     write_msh(out/"tetra_final_soft_volume_rebase.msh", final, c)
+    logged_steps = solver_log.count("Optimization iteration #")
+    solver_sec = elapsed
+    if a.trajectory:
+        match = re.search(r"\[occ-vvf\] solver_sec=([0-9.eE+-]+)", solver_log)
+        if not match or logged_steps < 1:
+            raise RuntimeError("VVF trajectory binary did not report its actual solver time/iterations")
+        solver_sec = float(match.group(1))
+        raw = out/"trajectory_raw"
+        paths = sorted(raw.glob("iter_*.mesh"), key=lambda p: int(p.stem.split("_")[-1]))
+        if [int(p.stem.split("_")[-1]) for p in paths] != list(range(logged_steps+1)):
+            raise RuntimeError("VVF callback trajectory is incomplete")
+        trajectory = out/"trajectory"
+        trajectory.mkdir()
+        for step, path in enumerate(paths):
+            snapshot = validate_solver_output(out/"input.mesh", meshio.read(path), v, c)
+            if step == 0 and not np.allclose(snapshot, v, rtol=1e-6, atol=1e-9):
+                raise RuntimeError("VVF callback initial mesh mismatch")
+            if step == logged_steps and not np.allclose(snapshot, final, rtol=1e-6, atol=1e-9):
+                raise RuntimeError("VVF callback final mesh mismatch")
+            write_msh(trajectory/f"iter_{step:06d}.msh", snapshot, c)
+        # The final frame is precisely the saved solver result.
+        write_msh(trajectory/f"iter_{logged_steps:06d}.msh", final, c)
     _, initial = evaluate(v,c,ref,scale,gt,a.device)
     pred, fitted = evaluate(final,c,ref,scale,gt,a.device)
     save_mask(out/"pred_mask_final.nii.gz", pred, ref)
     sha_path = binary.parent.parent/"upstream_commit.txt"
-    summary.update(initial=initial, final=fitted, optimizer_wall_time_sec=elapsed,
-                   solver_command=solver_cmd, logged_outer_iterations=solver_log.count("Optimization iteration #"),
+    summary.update(initial=initial, final=fitted, optimizer_wall_time_sec=solver_sec, solver_process_sec=elapsed,
+                   solver_command=solver_cmd, logged_outer_iterations=logged_steps,
                    initial_geometric_dice=initial["geometric_dice"], final_geometric_dice=fitted["geometric_dice"],
                    upstream_commit=sha_path.read_text().strip() if sha_path.exists() else None,
-                   connectivity_preserved=True, visualization_trajectory="initial/final only")
+                   connectivity_preserved=True, iterations=logged_steps,
+                   visualization_trajectory="actual outer-iteration callback" if a.trajectory else "initial/final only",
+                   optimizer_timing_scope="smoother.run including monitoring callback, excluding snapshot disk writes" if a.trajectory else "solver process")
     (out/"training_summary.json").write_text(json.dumps(summary, indent=2))
     comparison = {"VersatileVolumeFitting": summary}
     if a.compare_run:

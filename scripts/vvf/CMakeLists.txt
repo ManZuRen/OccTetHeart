@@ -45,3 +45,40 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/geogram_smooth_capped.cpp"
 ${_vvf_capped_src}")
 add_executable(geogram_smooth_capped "${CMAKE_CURRENT_BINARY_DIR}/geogram_smooth_capped.cpp")
 target_link_libraries(geogram_smooth_capped PRIVATE Mesh_smoothing_3 geogram)
+
+# Separate instrumented executable: the official outer-iteration callback
+# copies actual mesh states. It never asks the solver to stop or changes its
+# settings. Disk writes occur after optimization, not inside the callback.
+string(REPLACE "smoother.run();" [=[
+    std::vector<std::pair<unsigned, std::vector<GEO::vec3>>> snapshots;
+    smoother.set_callback_function([&](const auto &status, const auto &, const auto &) {
+        std::vector<GEO::vec3> points;
+        points.reserve(mesh.vertices.nb());
+        for (auto v : mesh.vertices) points.push_back(mesh.vertices.point(v));
+        snapshots.emplace_back(status.outer_iter_nb, std::move(points));
+        return false;
+    });
+    auto begin = std::chrono::steady_clock::now();
+    smoother.run();
+    std::cout << "[occ-vvf] solver_sec=" << std::setprecision(17)
+              << std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count()
+              << std::endl;
+]=] _vvf_video "${_vvf_capped_src}")
+string(REPLACE "GEO::mesh_save(mesh, \"output.mesh\");" [=[
+    if (!GEO::mesh_save(mesh, "output.mesh")) return EXIT_FAILURE;
+    std::filesystem::create_directory("trajectory_raw");
+    for (const auto &[iteration, points] : snapshots) {
+        for (auto v : mesh.vertices) mesh.vertices.point(v) = points.at(v);
+        if (!GEO::mesh_save(mesh, "trajectory_raw/iter_" + std::to_string(iteration) + ".mesh"))
+            return EXIT_FAILURE;
+    }
+]=] _vvf_video "${_vvf_video}")
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/geogram_smooth_trajectory.cpp"
+     CONTENT "#include <chrono>
+#include <iomanip>
+#include <filesystem>
+#include <string>
+#include <exception>
+${_vvf_video}")
+add_executable(geogram_smooth_trajectory "${CMAKE_CURRENT_BINARY_DIR}/geogram_smooth_trajectory.cpp")
+target_link_libraries(geogram_smooth_trajectory PRIVATE Mesh_smoothing_3 geogram)

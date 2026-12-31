@@ -16,7 +16,7 @@ from occtetheart.synthetic import rasterize_tets
 from occtetheart.visualize import surface
 
 
-def make_video(run, fps=12):
+def make_video(run, fps=12, winding_device=None):
     run=Path(run)
     meta=json.loads((run/"training_summary.json").read_text())
     paths=sorted((run/"trajectory").glob("iter_*.msh"))
@@ -28,6 +28,7 @@ def make_video(run, fps=12):
     gtpath=run/"gt_mask.nii.gz"
     ref=load_volume(gtpath if gtpath.exists() else meta["label_nifti"])
     gt=foreground(ref["array"],[1 if gtpath.exists() else meta["label_value"]]).transpose(2,1,0)
+    method = meta.get("method") or ("OccTetHeart " + meta["preset"] if meta.get("preset") else "OccTetHeart")
     scale=meta.get("target_rescale",.01)
     spacing=grid_spacing(ref,scale)
     center=(ref["size_xyz"]-1)/2
@@ -52,7 +53,11 @@ def make_video(run, fps=12):
         pts=mesh.points
         lo=np.minimum(lo,(pts/scale).min(0))
         hi=np.maximum(hi,(pts/scale).max(0))
-        if is_surface:
+        if winding_device is not None:
+            from occtetheart.volume_baseline import winding_mask
+            sv, sf = (pts, mesh.get_cells_type("triangle")) if is_surface else surface(mesh)
+            pred = winding_mask(sv, sf, ref, scale, gt.shape[::-1], winding_device).transpose(2,1,0)
+        elif is_surface:
             with np.load(path.with_suffix(".npz")) as cached:
                 pred=cached["mask"]
             if pred.shape!=gt.shape:
@@ -129,7 +134,7 @@ def make_video(run, fps=12):
             marker.set_xdata([r["iteration"],r["iteration"]])
             cursor.set_data([r["iteration"]],[r["geometric_dice"]])
             fig.suptitle(
-                f"Iteration {r['iteration']:04d} / {meta['iterations']}  |  Dice {r['geometric_dice']:.4f}  |  "
+                f"{method} | Iteration {r['iteration']:04d} / {meta['iterations']}  |  Dice {r['geometric_dice']:.4f}  |  "
                 f"FP {r['false_positive_voxels']}  FN {r['false_negative_voxels']}" + ("" if is_surface else f"  |  negative tets {r['negative_tets']}"),
                 fontsize=14)
             for _ in range(fps if i in (0,len(paths)-1) else 1):
@@ -143,6 +148,7 @@ if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run-dir",type=Path,required=True)
     p.add_argument("--fps",type=int,default=12)
+    p.add_argument("--winding-device", help="Use common exact winding evaluator for each frame (cpu or cuda).")
     a=p.parse_args()
     if a.fps<=0: p.error("--fps must be positive")
-    make_video(a.run_dir,a.fps)
+    make_video(a.run_dir,a.fps,a.winding_device)

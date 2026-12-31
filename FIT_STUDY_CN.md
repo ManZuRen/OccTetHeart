@@ -120,3 +120,21 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/run_cuda_occupancy.sh speed
 四组使用相同 combined200 配置。joint 对应的 speed 使用 CUDA 投影。单独 fit 选择 `--occupancy-backend cuda_tile` 和可选的 `--graph-nvp`。每个线程块处理 32 个采样点，4 个 warp 共享每批最多 16 个四面体面参数，按原顺序相乘。活动块路径为域外单元分配零个候选，省去 nonzero 同步，不返回 selected_indices。每步重新生成候选，反向复用所属块索引。graph 和 both 采用分段 CUDA Graph。每层的 Tiny-CUDA-NN DenseGrid 在图外执行，图中仅含 PyTorch 特征投影、MLP、坐标更新及其反向。编码器保持可训练，重置网络后重新捕获。导出仍走原模型。训练摘要 graph_scope 为 torch_coupling_tails，不能与整网捕获混称。
 
 summary.csv 的 it_s、ms_per_step 包含重捕获和日志，capture_sec 为整次训练累计捕获时间。loss_to_vertices_ms 包含占据、投影及正则反向到顶点，nvp_backward_ms 为顶点到参数的反向，两者之和为 backward_ms。采样计时只用于定位开销。用相同案例比较整步耗时、winding_dice、RR05、MR05、neg 和 first_invalid_step。
+
+## 四方法统一对照（fast-v1 + 8³ 分块）
+
+```bash
+cd ~/projects/OccTetHeart
+git pull --ff-only origin codex/occtetheart-clean
+CUDA_VISIBLE_DEVICES=0 bash scripts/run_fourway_comparison.sh
+# 仅先看一个案例：在末尾加 --cases tube
+# 中断恢复：OUT=/原结果目录 CUDA_VISIBLE_DEVICES=0 bash scripts/run_fourway_comparison.sh --resume
+# 可显式 --cases-root /已有benchmark目录/cases 重用原案例。
+```
+
+六个既有稠密案例、同一初始网格/外表面、同一目标体素。OccTetHeart 为 fast-v1，分块改为 8³、200 步；其他优化参数不变（pair-voxel 上限不变，实际单批最多 8192 对）。GHD/DOPH 使用官方形变基或近似绕数核心的既有体素适配，各200步，可选 --surface-iterations 300；不声称复现原论文所有任务/损失。VVF 原始外层上限100，允许提前收敛。默认每5步记录真实状态（--snapshot-every 1 可逐步），VVF 每个实际外层迭代通过官方监控回调记录；不插值、不反复截断重启求解器。单独编译 geogram_smooth_trajectory，不改变原二进制/上游源文件，快照在求解完后写出。
+
+- 所有终点和视频帧均用原体素中心、同一绕数阈值 .5、无平滑 Dice。RR/MR/翻转仅对体网格输出报告，GHD/DOPH 不人为补体网格。
+- 输出 `ROOT/outputs/fourway_tile8_时间戳`；summary.csv、aggregate.csv（仅四组全完成案例）、trajectory.csv、failures.csv。每例 `runs/案例/方法/` 保存 final.obj、pred_mask_geometric.nii.gz、optimization.mp4、trajectory/、日志/参数、几何指标；OccTetHeart/VVF 额外保存完整 final MSH。每例 comparison.mp4 为四方法 2×2 过程展示，帧按各自实际迭代采样，非等时播放。
+- 记录视频会增加额外耗时：OccTetHeart 的 iterations_sec 含快照和 rebase，GHD/DOPH 的 optimizer_wall_time_sec 不含评价/导出；VVF 的 solver_sec 含监控回调但不含快照写盘。另存 fit 进程耗时，不含视频编码；不能把这些时长当作严格无记录的速度微基准。
+- 现有环境直接运行，脚本只增量配置/编译 VVF 回调版本，不重装依赖。若缺少 GHD/DOPH 或 VVF，按已有 setup 脚本安装。失败会保留日志和已完成结果，恢复时跳过已完成拟合并补齐未完成视频。
