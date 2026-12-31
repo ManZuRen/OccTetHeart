@@ -168,7 +168,7 @@ def _parallel_block_values(
     face_origins, inward_normals, face_scale, opacities, sorted_block_ids,
     sorted_tetra_ids, grid_shape, block_shape,
     volume_shape, origin, spacing, alpha, bias, mode, multiply_opacity,
-    global_gate_thresh, global_gate_steepness, pair_batch_size, max_pair_voxels, active_only=False,
+    global_gate_thresh, global_gate_steepness, pair_batch_size, max_pair_voxels, active_only=False, backend="batched",
 ):
     """Packed (block, tetrahedron) assignments. Each GPU batch spans many blocks.
 
@@ -194,6 +194,10 @@ def _parallel_block_values(
         # GEMM avoids allocating [pairs, voxels, 4, 3], and evaluates all
         # candidate pairs in this batch together.
         intercept = ((pair_origins[:, None, :] - orig) * normals).sum(-1)
+        if backend == "cuda_fused":
+            from occtetheart.cuda_occupancy import product
+            rows = torch.cat((normals, intercept.unsqueeze(-1), scales), -1).reshape(-1, 20)
+            return product(rows, relative, counts, alpha, bias, fused=True)
         signed = linear(relative, normals.reshape(-1, 3)).reshape(
             tile_points, -1, 4).permute(1, 0, 2)
         h = (signed + intercept[:, None, :]) / scales[:, None, :, 0]
@@ -202,11 +206,14 @@ def _parallel_block_values(
             value = value * opacity[:, 0, None]
         if mode == "prob_union":
             value = (1 - value).clamp(0, 1)
+        if backend == "cuda_prod":
+            from occtetheart.cuda_occupancy import product
+            return product(value, relative, counts)
         return torch.segment_reduce(value, reduction, lengths=counts, axis=0, unsafe=True)
 
     # Save only small geometry/segment metadata for large renders; recompute
     # pair occupancy during backward instead of saving all pair-voxel tensors.
-    use_checkpoint = torch.is_grad_enabled() and num_pairs * tile_points > _CHECKPOINT_PAIR_VOXELS
+    use_checkpoint = backend != "cuda_fused" and torch.is_grad_enabled() and num_pairs * tile_points > _CHECKPOINT_PAIR_VOXELS
     partial_ids, partial_values = [], []
     for start in range(0, num_pairs, pair_batch_size):
         ids = sorted_tetra_ids[start:start + pair_batch_size]
@@ -276,7 +283,7 @@ def render_occ_volume_from_tetrahedra(
     occupancy_backend: str = "batched",
     active_only: bool = False,
 ) -> dict:
-    if active_only and occupancy_backend != "batched":
+    if active_only and occupancy_backend == "serial":
         raise ValueError("Active tiles require batched rendering")
     if vertices.ndim != 2 or vertices.shape[-1] != 3:
         raise ValueError("vertices must have shape [N, 3].")
@@ -284,8 +291,11 @@ def render_occ_volume_from_tetrahedra(
         raise ValueError("cells must have shape [T, 4].")
     if tetra_chunk_size <= 0:
         raise ValueError("tetra_chunk_size must be positive.")
-    if occupancy_backend not in {"batched", "serial"}:
-        raise ValueError("occupancy_backend must be batched or serial.")
+    if occupancy_backend not in {"batched", "serial", "cuda_prod", "cuda_fused"}:
+        raise ValueError(f"Unknown occupancy backend {occupancy_backend}")
+    if occupancy_backend in {"cuda_prod", "cuda_fused"}:
+        if not vertices.is_cuda or vertices.dtype != torch.float32 or mode != "prob_union" or multiply_opacity:
+            raise ValueError("CUDA occupancy needs CUDA float32, prob_union and no opacity multiplier")
     if mode not in {"sum","sum_clip","max","bin","prob_union"}:
         raise ValueError(f"Unsupported tetra occupancy mode: {mode}")
     pair_batch_size = tetra_chunk_size * 4 if block_pair_batch_size is None else int(block_pair_batch_size)
@@ -382,13 +392,13 @@ def render_occ_volume_from_tetrahedra(
     order = torch.argsort(block_linear)
     sorted_block_ids = block_linear[order]
     sorted_tetra_ids = pair_tetra_ids[order]
-    if occupancy_backend == "batched":
+    if occupancy_backend != "serial":
         volume, num_pair_batches, effective_pair_batch, used_checkpoint, unique_block_ids = _parallel_block_values(
             active_face_origins, active_inward_normals, active_face_scale, active_opacities,
             sorted_block_ids, sorted_tetra_ids,
             (grid_shape_z, grid_shape_y, grid_shape_x), (block_size_z, block_size_y, block_size_x),
             tuple(map(int, volume_shape_zyx)), origin_xyz, spacing_xyz, alpha, halfspace_bias, mode,
-            multiply_opacity, global_gate_thresh, global_gate_steepness, pair_batch_size, max_pair_voxels, active_only,
+            multiply_opacity, global_gate_thresh, global_gate_steepness, pair_batch_size, max_pair_voxels, active_only, occupancy_backend,
         )
     else:
         unique_block_ids, block_counts = torch.unique_consecutive(sorted_block_ids, return_counts=True)
@@ -457,7 +467,7 @@ def render_occ_volume_from_tetrahedra(
             "effective_pair_batch_size": effective_pair_batch,
             "checkpoint_pair_batches": used_checkpoint,
             "num_block_assignments": int(total_pairs),
-            "pair_voxels": int(total_pairs * block_size_x * block_size_y * block_size_z) if occupancy_backend == "batched" else None,
+            "pair_voxels": int(total_pairs * block_size_x * block_size_y * block_size_z) if occupancy_backend != "serial" else None,
             "alpha": float(alpha),
             "soft_boundary_width": float(effective_soft_width),
         },

@@ -74,7 +74,7 @@ def parse_args():
     parser.add_argument("--tetra-chunk-size", type=int, default=512, help="Legacy serial chunk size; batched default is 4x this many block-tet assignments.")
     parser.add_argument("--block-pair-batch-size", type=int, default=int(os.environ.get("OCC_BLOCK_PAIR_BATCH_SIZE","2048")), help="Block-tetra assignments processed concurrently per GPU batch.")
     parser.add_argument("--max-pair-voxels", type=int, default=int(os.environ.get("OCC_MAX_PAIR_VOXELS","4194304")), help="Cap candidate pair-voxel evaluations per batch.")
-    parser.add_argument("--occupancy-backend",choices=("batched","serial"),default=os.environ.get("OCC_OCCUPANCY_BACKEND","batched"),help="Batched GPU implementation or original serial reference.")
+    parser.add_argument("--occupancy-backend",choices=("batched","serial","cuda_prod","cuda_fused"),default=os.environ.get("OCC_OCCUPANCY_BACKEND","batched"),help="batched/serial reference, CUDA product or fused halfspace+product.")
     parser.add_argument("--loss-roi-z-mode", choices=("gt_nonempty_slices", "union", "full"), default="gt_nonempty_slices",
                         help="Full evaluates all NIfTI voxels; union crops to mesh+label bbox; gt_nonempty_slices uses labelled Z extent.")
     parser.add_argument("--adaptive-support", action="store_true", help="Use per-cell bounds for --boundary-thresh instead of a scalar padding.")
@@ -695,7 +695,10 @@ def main():
     torch.cuda.synchronize()
     if not np.isfinite(args.target_rescale) or args.target_rescale <= 0:
         raise ValueError("--target-rescale must be finite and positive.")
-    if args.active_block_loss and (args.loss_roi_z_mode != "full" or args.occupancy_backend != "batched"
+    if args.occupancy_backend in ("cuda_prod", "cuda_fused"):
+        from occtetheart.cuda_occupancy import load_kernel
+        load_kernel()  # exclude extension build from iteration timing
+    if args.active_block_loss and (args.loss_roi_z_mode != "full" or args.occupancy_backend == "serial"
                                    or args.projection_kind == "occupancy-profile"):
         raise ValueError("Active loss requires full grid, batched backend and no profile sampling.")
     if args.l1_union_margin is not None and (not args.active_block_loss or args.l1_union_margin < 0):

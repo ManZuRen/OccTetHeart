@@ -50,17 +50,27 @@ STUDY = {
 
 # Optional CUDA arms mirror the existing controls without changing old defaults.
 CUDA_STUDY = {"cuda_"+name: settings for name, settings in STUDY.items()}
+OCC_ARMS = {prefix+name: (name, backend) for name in (*STUDY, *CUDA_STUDY)
+            for prefix, backend in (("prod_", "cuda_prod"), ("fused_", "cuda_fused"))}
 ALL_STUDY = {**STUDY, **CUDA_STUDY}
+ALL_STUDY.update({name: ALL_STUDY[base] for name,(base,_) in OCC_ARMS.items()})
+
+
+def arm_backends(name):
+    base, occupancy = OCC_ARMS.get(name, (name, "batched"))
+    return ("cuda" if base in CUDA_STUDY else "cpu"), occupancy
 
 
 def study_command(case, out, meta, name, seed, lr, weight, snapshot, method):
     steps, packed, roi, barrier, decay = ALL_STUDY[name]
-    if name in CUDA_STUDY and method != "projection_occ":
+    projection, occupancy = arm_backends(name)
+    if projection == "cuda" and method != "projection_occ":
         raise ValueError("CUDA projection arms require projection_occ")
     cmd = fit_command(case, out, meta, method, seed, lr, weight, snapshot, steps)
     cmd[cmd.index("--model-path")+1] = str(out/name)
     cmd += ["--track-volumes"]
-    if name in CUDA_STUDY:
+    cmd[cmd.index("--occupancy-backend")+1] = occupancy
+    if projection == "cuda":
         cmd += ["--projection-backend","cuda"]
     if packed:
         cmd += ["--active-block-loss"]
@@ -141,7 +151,7 @@ def main():
         a.methods = a.arms or list(STUDY)
         if len(set(a.methods)) != len(a.methods):
             p.error("Duplicate study arm")
-    if a.study=="occupancy" and any(m in CUDA_STUDY for m in a.methods):
+    if a.study=="occupancy" and any(arm_backends(m)[0]=="cuda" for m in a.methods):
         p.error("CUDA projection arms require --study projection_occ")
     if (not all(math.isfinite(x) and x>0 for x in (a.inn_lr,a.projection_weight))
         or a.snapshot_every<0 or a.threads<1 or a.iterations<3):
@@ -169,7 +179,8 @@ def main():
         sample_every=os.getenv("OCC_SAMPLE_EVERY","0"),
         nvp_steps={m:ALL_STUDY[m][0] for m in a.methods} if a.study else a.iterations,
         vvf_outer_iteration_cap=100, projection_weight=a.projection_weight, inn_lr=a.inn_lr,
-        projection_backend={m: ("cuda" if m in CUDA_STUDY else "cpu") if a.study else a.projection_backend for m in a.methods},
+        occupancy_backend={m:arm_backends(m)[1] for m in a.methods},
+        projection_backend={m: arm_backends(m)[0] if a.study else a.projection_backend for m in a.methods},
         quality_weights=[.05,.2,1.], seed=a.seed, rebase_every=100,
         dice="full-volume voxel-center winding threshold .5, no smoothing",
         cases={k:str(v) for k,v in cases.items()})
@@ -213,6 +224,7 @@ def main():
                 optimizer_sec=optimizer_sec,process_sec=process_sec,
                 pre_step_peak_neg=profile.get("peak_neg"), first_invalid_step=profile.get("first_invalid"),
                 l1_denominator=profile.get("denominator"), ms_per_step=profile.get("ms_step"),
+                occupancy_backend=profile.get("occupancy_backend"), peak_MB=profile.get("peak_MB"),
                 projection_backend=profile.get("projection_backend"), projection_ms=profile.get("projection"),occupancy_ms=profile.get("occupancy"),
                 backward_ms=profile.get("backward"),profile_active_fraction=profile.get("active_fraction"),
                 profile_matched_fraction=profile.get("matched_fraction"),
@@ -266,12 +278,15 @@ def main():
                     soft=None
                     profile={}
                 else:
-                    backend = ("cuda" if method in CUDA_STUDY else "cpu") if a.study else a.projection_backend
+                    backend = arm_backends(method)[0] if a.study else a.projection_backend
                     s=validate_fit(run,a.study or method,a.projection_weight,a.inn_lr,steps,backend)
                     opt=s["iterations_sec"]
                     it=steps
                     soft=s.get("hard_dice_score")
                     profile=dict(s.get("sampled_phase_ms",{}))
+                    if s["occupancy_backend"] != arm_backends(method)[1]:
+                        raise RuntimeError("Unexpected occupancy backend")
+                    profile.update(occupancy_backend=s["occupancy_backend"],peak_MB=s["peak_cuda_memory_allocated_mb"])
                     profile["projection_backend"]=s.get("projection_backend")
                     profile["ms_step"]=s.get("ms_per_step")
                     if a.study:

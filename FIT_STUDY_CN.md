@@ -46,3 +46,18 @@ python -m occtetheart.benchmark_occupancy --study projection_occ --arms combined
 上面的两组只改变投影后端。单测输出六个案例的面心最近点、法向和顶点梯度一致性校验以及预热后的投影前向 wall-clock 中位耗时。训练比较看 summary.csv 的 projection_ms、ms_per_step、optimizer_sec、winding_dice、RR05、MR05、neg。
 
 可用 `--arms cuda_base300 cuda_base200 cuda_packed200 cuda_roi200 cuda_barrier200 cuda_lr200 cuda_combined200` 对照 CUDA 下的分项改动，也可以混合 CPU 与 CUDA 组，例如 packed200 cuda_packed200。普通 `--methods projection projection_occ occupancy vvf --projection-backend cuda` 仅改变前两个方法的投影后端。默认已有六个形状；`--case-dir` 可重复加入真实案例（仅稠密监督），`--seed` 可改变随机种子。若中断，使用相同命令、同一 OUT 并追加 `--resume`，已完成且保存了 benchmark_done.json 的组会跳过，未完成的组从初始网格重跑，保留旧目录。
+
+## 占据 CUDA 对照
+
+激活现有环境，在仓库根目录执行。脚本默认使用 /usr/local/cuda-12.4，可用 OCC_CUDA_HOME 覆盖。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/run_cuda_occupancy.sh check
+CUDA_VISIBLE_DEVICES=0 bash scripts/run_cuda_occupancy.sh joint
+CUDA_VISIBLE_DEVICES=0 bash scripts/run_cuda_occupancy.sh pure
+```
+
+- check 编译并核对饱和、多个零因子、跨批、边界块、顶点梯度。六例初始网格用 alpha=16/32/100 检查，计时固定 alpha=100，预热 3 次、10 次取中位数。微基准记录在输出目录旁的 *.micro.*.csv。前向含候选生成及渲染，反向到顶点，不含 NVP 或损失。
+- joint 自动先执行占据和投影测试，再固定 CUDA 投影、比较三种占据实现。pure 自动先做占据测试，拟合仅使用占据和原正则。cpu-projection 固定原 CPU 投影。训练默认六例，可追加 --cases tube torus。中断后指定 OUT=原目录，命令末尾追加 --resume。
+- 组名前缀 prod_ 仅替换批内分段乘积及反向。fused_ 再融合四面归一化距离、sigmoid 和乘积，反向重算并按块与四面体的配对归约梯度。配对排序、半空间参数构造、跨批合并、顶点梯度汇总及 NVP 仍用原路径。cuda_ 指投影，fused_cuda_combined200 表示两者都开。
+- 单独 fit 使用 --occupancy-backend cuda_prod 或 cuda_fused，限 FP32、固定体素间距、prob_union、无额外 opacity、一阶求导。默认 batched。summary.csv 的 backward_ms 是整个训练反向，peak_MB 是进程训练峰值。看整步 ms_per_step、winding_dice、RR05、MR05、翻转和首次非法步，浮点舍入可能改变优化轨迹。
