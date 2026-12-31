@@ -121,20 +121,19 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/run_cuda_occupancy.sh speed
 
 summary.csv 的 it_s、ms_per_step 包含重捕获和日志，capture_sec 为整次训练累计捕获时间。loss_to_vertices_ms 包含占据、投影及正则反向到顶点，nvp_backward_ms 为顶点到参数的反向，两者之和为 backward_ms。采样计时只用于定位开销。用相同案例比较整步耗时、winding_dice、RR05、MR05、neg 和 first_invalid_step。
 
-## 四方法统一对照（fast-v1 + 8³ 分块）
+## 官方方法统一对照（fast-v1 + 8³ 分块）
 
 ```bash
 cd ~/projects/OccTetHeart
 git pull --ff-only origin codex/occtetheart-clean
 CUDA_VISIBLE_DEVICES=0 bash scripts/run_fourway_comparison.sh
-# 仅先看一个案例：在末尾加 --cases tube
-# 中断恢复：OUT=/原结果目录 CUDA_VISIBLE_DEVICES=0 bash scripts/run_fourway_comparison.sh --resume
-# 可显式 --cases-root /已有benchmark目录/cases 重用原案例。
+# 使用已有案例和已完成的体网格结果（旧 GHD/DOPH 不复用）：
+# CUDA_VISIBLE_DEVICES=0 bash scripts/run_fourway_comparison.sh --cases-root "$OLD/cases" --reuse-volume-from "$OLD"
+# 中断恢复：OUT=/原结果目录 加 --resume，保持其他参数一致。
 ```
 
-六个既有稠密案例、同一初始网格/外表面、同一目标体素。OccTetHeart 为 fast-v1，分块改为 8³、200 步；其他优化参数不变（pair-voxel 上限不变，实际单批最多 8192 对）。GHD/DOPH 使用官方形变基或近似绕数核心的既有体素适配，各200步，可选 --surface-iterations 300；不声称复现原论文所有任务/损失。VVF 原始外层上限100，允许提前收敛。默认每5步记录真实状态（--snapshot-every 1 可逐步），VVF 每个实际外层迭代通过官方监控回调记录；不插值、不反复截断重启求解器。单独编译 geogram_smooth_trajectory，不改变原二进制/上游源文件，快照在求解完后写出。
+六个既有稠密案例、相同输入四面体网格/外表面和目标体素。OccTetHeart 保持 fast-v1、8³ 分块、200 步；VVF 官方求解器外层上限100，允许提前停止。GHDHeart 直接调用固定版本的官方 `GHD_Cardiac.fitting2target`，按 `Demo/example.py` 的500步、36基、AdamW 0.005、每100步衰减0.8、原始距离加权Dice/拉普拉斯/厚度损失（1/0.001/0.001）；原生每步2000正点、6000负点（不足则用已有点），负点来自前景包围盒扩展0.05。合成形状无心脏解剖标志，保留公共输入坐标以及官方CPD配准，省去心脏专用解剖初始坐标系构建；不改变形变/损失/采样算法。GHD 的厚度阈值仍用原始尺度（0.01单位/mm）。[GHD 官方示例](https://github.com/Luo-Yihao/GHDHeart/blob/f150dbd6fedbdedce656be2012f784870b41c2ce/Demo/example.py)。[DOPH 官方仓库](https://github.com/Luo-Yihao/DOPH/blob/6f86203981aa26c8c5d418eaf7aea36dccb3c23d/README.md)仅公开稀疏体素化/重网格化，形变拟合指向GHDHeart，因此不再构造一个独立的DOPH拟合对照。
 
-- 所有终点和视频帧均用原体素中心、同一绕数阈值 .5、无平滑 Dice。RR/MR/翻转仅对体网格输出报告，GHD/DOPH 不人为补体网格。
-- 输出 `ROOT/outputs/fourway_tile8_时间戳`；summary.csv、aggregate.csv（仅四组全完成案例）、trajectory.csv、failures.csv。每例 `runs/案例/方法/` 保存 final.obj、pred_mask_geometric.nii.gz、optimization.mp4、trajectory/、日志/参数、几何指标；OccTetHeart/VVF 额外保存完整 final MSH。每例 comparison.mp4 为四方法 2×2 过程展示，帧按各自实际迭代采样，非等时播放。
-- 记录视频会增加额外耗时：OccTetHeart 的 iterations_sec 含快照和 rebase，GHD/DOPH 的 optimizer_wall_time_sec 不含评价/导出；VVF 的 solver_sec 含监控回调但不含快照写盘。另存 fit 进程耗时，不含视频编码；不能把这些时长当作严格无记录的速度微基准。
-- 现有环境直接运行，脚本只增量配置/编译 VVF 回调版本，不重装依赖。若缺少 GHD/DOPH 或 VVF，按已有 setup 脚本安装。失败会保留日志和已完成结果，恢复时跳过已完成拟合并补齐未完成视频。
+- 统一用原体素中心、同一绕数阈值0.5计算Dice、FP、FN；仅体网格报告RR/MR/翻转。GHD输出表面，不人为生成体网格。
+- 输出 `ROOT/outputs/official_tile8_时间戳`，summary.csv、aggregate.csv、trajectory.csv、failures.csv。每例 `runs/案例/方法/` 保存 final.obj、pred_mask_geometric.nii.gz、optimization.mp4、trajectory/；体网格方法另外保存MSH。GHD记录官方每10步的实际状态、最终状态及独立 registered.obj；OccTetHeart 默认每5步，VVF保留每个实际外层迭代。comparison.mp4 为三方法并列展示，非等时播放。
+- GHD独立记录 basis_sec、registration_sec、optimizer_sec、fit_sec（前三项之和）、process_sec；其他方法保持原计时。过程耗时不包括视频编码。复用前校验输入、目标和连接关系，已完成的体网格组不重跑。若依赖缺失，按已有setup脚本补齐。

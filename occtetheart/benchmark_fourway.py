@@ -1,10 +1,10 @@
-"""Six-case dense-mask comparison with actual trajectories and common winding Dice."""
+"""Three distinct official fitting methods on six shared voxel cases."""
 import argparse
 import csv
 import json
 import os
 from pathlib import Path
-import subprocess
+import shutil
 import sys
 from datetime import datetime
 from statistics import mean
@@ -14,7 +14,7 @@ from occtetheart.synthetic import BENCHMARK_CASES
 from occtetheart.benchmark_occupancy import study_command, validate_fit
 from occtetheart.benchmark_vvf_refine import FINAL, run_command, checked_mesh, check_target
 
-METHODS = ("occtetheart", "ghd", "doph", "vvf")
+METHODS = ("occtetheart", "ghd", "vvf")
 
 
 def commands(case, out, meta, snapshot, surface_steps, surface_root, surface_python, threads, device):
@@ -23,11 +23,11 @@ def commands(case, out, meta, snapshot, surface_steps, surface_root, surface_pyt
     i = ours.index("--block-size")
     ours[i+1:i+4] = ["8"]*3
     result = {"occtetheart": ours}
-    for method in ("ghd", "doph"):
+    for method in ("ghd",):
         result[method] = [surface_python, "-m", "occtetheart.surface_baseline",
                           "--method", method, "--case-dir", str(case),
                           "--output-dir", str(out/method), "--third-party-root", str(surface_root),
-                          "--iterations", str(surface_steps), "--snapshot-every", str(snapshot),
+                          "--iterations", str(surface_steps),
                           "--device", device, "--seed", "42"]
     result["vvf"] = [sys.executable, "-m", "occtetheart", "volume-baseline",
                      "--case-dir", str(case), "--output-dir", str(out/"vvf"),
@@ -59,8 +59,8 @@ def montage(case_out):
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-filter_complex_threads", "1"]
     for p in videos:
         cmd += ["-i", str(p)]
-    filters = ";".join(f"[{i}:v]scale=840:420,setsar=1[v{i}]" for i in range(4))
-    filters += ";[v0][v1][v2][v3]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0:shortest=0[v]"
+    filters = ";".join(f"[{i}:v]scale=840:420,setsar=1[v{i}]" for i in range(3))
+    filters += ";[v0][v1][v2]hstack=inputs=3:shortest=0[v]"
     cmd += ["-filter_complex", filters, "-map", "[v]", "-c:v", "libx264",
             "-pix_fmt", "yuv420p", str(case_out/"comparison.mp4")]
     run_command(cmd, case_out/"comparison_video.log")
@@ -72,13 +72,14 @@ def main():
     p.add_argument("--cases", nargs="+", choices=BENCHMARK_CASES, default=list(BENCHMARK_CASES))
     p.add_argument("--cases-root", type=Path, help="Reuse previously generated identical case directories")
     p.add_argument("--snapshot-every", type=int, default=5)
-    p.add_argument("--surface-iterations", type=int, default=200)
+    p.add_argument("--surface-iterations", type=int, default=500)
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--surface-python", default=os.getenv("SURFACE_PY", sys.executable))
     p.add_argument("--surface-root", type=Path, default=Path(os.environ.get("OCC_SURFACE_ROOT",
                    "/mnt/nas/PrivateSpace/limingxuan/z/OccTetHeart/third_party")))
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--reuse-volume-from", type=Path, help="Copy completed OccTetHeart/VVF runs from a previous comparison; never reuse old surface fits.")
     a = p.parse_args()
     if min(a.snapshot_every,a.surface_iterations,a.threads) < 1 or len(set(a.cases)) != len(a.cases):
         p.error("Invalid snapshot interval, iterations, threads or duplicate cases")
@@ -92,7 +93,10 @@ def main():
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=a.resume)
     cases = {name: (a.cases_root.resolve() if a.cases_root else out/"cases")/name for name in a.cases}
-    protocol = dict(cases={k:str(v) for k,v in cases.items()}, methods=list(METHODS),
+    reuse = a.reuse_volume_from.resolve() if a.reuse_volume_from else None
+    if reuse == out:
+        p.error("Reuse source must be a different output directory")
+    protocol = dict(version="official-ghd-v1",reuse_volume_from=str(reuse) if reuse else None,cases={k:str(v) for k,v in cases.items()}, methods=list(METHODS),
                     preset=FAST_V1, block_size=[8]*3, seed=42, occ_iterations=200,
                     surface_iterations=a.surface_iterations, vvf_iteration_cap=100,
                     snapshot_every=a.snapshot_every, threads=a.threads, device=a.device,
@@ -121,7 +125,7 @@ def main():
         _, initial = evaluate(original.points,tets_of(original),ref,scale,gt,a.device)
         def row(method, metrics, steps, opt=None, process=None, run=None, timing=None):
             return dict(case=name,method=method,iteration=steps,
-                output_type="surface" if method in ("ghd","doph") else "tetrahedral",
+                output_type="surface" if method=="ghd" else "tetrahedral",
                 winding_dice=metrics["geometric_dice"],
                 fp=metrics["false_positive_voxels"],fn=metrics["false_negative_voxels"],
                 RR05=metrics.get("radius_ratio_p05"),MR05=metrics.get("mean_ratio_p05"),
@@ -129,6 +133,7 @@ def main():
                 RR_lt_02=metrics.get("radius_ratio_lt_0p2_count"),
                 neg=metrics.get("negative_signed_volume_count"),zero=metrics.get("zero_signed_volume_count"),
                 optimizer_sec=opt,process_sec=process,timing_scope=timing,
+                basis_sec=None,registration_sec=None,fit_sec=opt,
                 run=str(run or ""),video=str(run/"optimization.mp4") if run else "")
         rows.append(row("initial",initial,0))
         cmds = commands(case,case_out,meta,a.snapshot_every,a.surface_iterations,
@@ -139,6 +144,14 @@ def main():
             done = run/"comparison_done.json"
             fit_done = run/"fit_process.json"
             try:
+                if reuse and method!="ghd" and not run.exists():
+                    old = reuse/"runs"/name/method
+                    if (old/"fit_process.json").is_file() and (old/"training_summary.json").is_file():
+                        checked_mesh(old/"tetra_initial_local.msh",original,same_points=True)
+                        check_target(old/"gt_mask.nii.gz",ref,gt)
+                        checked_mesh(old/FINAL,original)
+                        shutil.copytree(old,run,ignore=shutil.ignore_patterns("comparison_done.json"))
+                        atomic_json(run/"reused_from.json",dict(run=str(old)))
                 if done.is_file():
                     record = json.loads(done.read_text())
                 else:
@@ -152,7 +165,7 @@ def main():
                     process = json.loads(fit_done.read_text())["process_sec"]
                     s = json.loads((run/"training_summary.json").read_text())
                     check_target(run/"gt_mask.nii.gz",ref,gt)
-                    if method in ("ghd","doph"):
+                    if method=="ghd":
                         expected_v,expected_f = surface(original)
                         first = meshio.read(run/"trajectory/iter_000000.obj")
                         fitted = meshio.read(run/"final.obj")
@@ -167,9 +180,9 @@ def main():
                         metrics = dict(geometric_dice=2*tp/max(1,int(pred.sum()+gt.sum())),
                                        false_positive_voxels=int(pred.sum())-tp,false_negative_voxels=int(gt.sum())-tp)
                         steps,opt = s["iterations"],s["optimizer_wall_time_sec"]
-                        if steps!=a.surface_iterations:
+                        if steps!=a.surface_iterations or s.get("backend")!="official-ghd-cardiac-fitting2target":
                             raise RuntimeError("Unexpected surface iteration count")
-                        timing = "optimizer only; excludes exact evaluation and snapshots"
+                        timing = "official fitting2target incl target weighting; excludes CPD/basis/evaluation"
                     else:
                         checked_mesh(run/"tetra_initial_local.msh",original,same_points=True)
                         fitted = checked_mesh(run/FINAL,original)
@@ -190,6 +203,8 @@ def main():
                     save_mask(run/"pred_mask_geometric.nii.gz",pred,ref)
                     atomic_json(run/"geometric.json",metrics)
                     record=row(method,metrics,steps,opt,process,run,timing)
+                    if method=="ghd":
+                        record.update(basis_sec=s["basis_sec"],registration_sec=s["registration_sec"],fit_sec=s["fit_wall_time_sec"])
                     atomic_json(done,record)
                 rows.append(record)
                 write_csv(out/"summary.csv",rows)
